@@ -1,0 +1,85 @@
+# pubsub-replay
+
+Record, inspect and replay Google Cloud Pub/Sub messages for local testing.
+
+Pub/Sub's own [seek](https://cloud.google.com/pubsub/docs/replay-overview) replays messages in the cloud, but you
+cannot edit them, and it does not help when the consumer runs on your laptop. `pubsub-replay` saves messages to a
+plain JSONL file that you can read and edit, then sends them again to the
+[emulator](https://cloud.google.com/pubsub/docs/emulator), a real topic, or straight to a push endpoint. It can also
+send duplicates, shuffle the order, or add delays, so you can test idempotency and retries.
+
+> Status: MVP sketch. The file format and flags may still change.
+
+## Install
+
+```bash
+make setup                 # .venv with the package and dev tools (Python 3.11+, PYTHON=... to override)
+source .venv/bin/activate
+pubsub-replay --help
+```
+
+## Usage
+
+```bash
+# 1. Record: pull messages from a subscription into a file.
+#    Messages are not acked by default, so they stay in the subscription.
+#    Use a dedicated subscription, or other consumers will miss what you ack.
+pubsub-replay record projects/my-proj/subscriptions/debug-sub -o events.jsonl --max 50 --redact email
+
+# 2. Inspect, then edit events.jsonl in any editor.
+pubsub-replay show events.jsonl
+
+# 3. Replay to a topic (in the emulator here) ...
+pubsub-replay replay events.jsonl --topic projects/local/topics/courses --emulator localhost:8085
+
+# ... or POST straight to a push endpoint, three times each, in random order.
+pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --duplicate 3 --shuffle --seed 1
+```
+
+| Command | Options |
+| --- | --- |
+| `record SUBSCRIPTION -o FILE` | `--max N` (default 100), `--ack`, `--idle-timeout SEC` (stop after N seconds without messages), `--redact KEY` (repeatable), `--raw`, `--emulator HOST:PORT` |
+| `show FILE` | `--width N` |
+| `replay FILE --topic T \| --push URL` | `--select 0,2-4`, `--duplicate N`, `--shuffle`, `--seed N`, `--delay SEC`, `--dry-run`, `--subscription NAME` (sent in push envelopes), `--emulator HOST:PORT` |
+
+The `--emulator` option sets `PUBSUB_EMULATOR_HOST`, so you can also export that variable instead.
+
+## Recording format
+
+Each line holds one message, see [examples/course-events.jsonl](examples/course-events.jsonl):
+
+```json
+{"message_id": "1001", "publish_time": "2026-11-28T09:00:00Z", "ordering_key": "course-42", "attributes": {"event": "course.created"}, "encoding": "json", "data": {"course_id": "course-42"}}
+```
+
+- `encoding` says how `data` is stored. `json` means a parsed JSON object or array, so you can edit it directly.
+  `text` means a UTF-8 string. `base64` is used for anything else, or for every message with `--raw`.
+- A `json` payload is written back without whitespace when it is replayed. The value stays the same, but the bytes
+  can differ. Record with `--raw` if the exact bytes matter.
+- Only `encoding` and `data` are required, so you can also write messages by hand.
+- Blank lines and lines that start with `//` are skipped, which lets you turn off a message without deleting it.
+- `--redact KEY` masks that key in attributes and anywhere in JSON payloads before anything is written to disk.
+  Recordings are git-ignored by default (`*.jsonl`) because they can contain real data.
+
+## Push delivery
+
+`--push` sends the same JSON envelope that a Pub/Sub push subscription POSTs: `message.data` (base64),
+`attributes`, `messageId`/`message_id`, `publishTime`/`publish_time`, `orderingKey`, and `subscription`. As in
+Pub/Sub, a 2xx response counts as an ack and anything else as a nack. Unwrapped (`--no-wrapper`) push payloads and
+authentication (OIDC tokens) are not supported yet.
+
+## Development
+
+```bash
+make test             # unit tests
+make lint             # ruff
+make emulator         # Pub/Sub emulator in Docker on localhost:8085 (separate terminal)
+make test-emulator    # also runs the end-to-end record → replay test against it
+```
+
+## Ideas for later
+
+- `--transform` with a small expression to change payloads on the fly, instead of editing the file.
+- A pytest helper: `replay_events("events.jsonl", push=client)` for consumers' integration tests.
+- Push authentication (OIDC) and unwrapped push payloads.
+- Simulating nacks and ack-deadline redelivery for subscriptions in the emulator.

@@ -1,0 +1,3 @@
+{"message_id": "1001", "publish_time": "2026-11-28T09:00:00Z", "ordering_key": "course-42", "attributes": {"event": "course.created"}, "encoding": "json", "data": {"course_id": "course-42", "title": "Algebra 1", "owner": "***REDACTED***"}}
+{"message_id": "1002", "publish_time": "2026-11-28T09:00:05Z", "ordering_key": "course-42", "attributes": {"event": "course.published"}, "encoding": "json", "data": {"course_id": "course-42", "version": 2}}
+// {"message_id": "1003", "publish_time": "2026-11-28T09:01:00Z", "ordering_key": "course-42", "attributes": {"event": "course.deleted"}, "encoding": "json", "data": {"course_id": "course-42"}}
