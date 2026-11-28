@@ -9,3 +9,4 @@ dist/
 # Recordings can hold real payloads; keep them out of git unless added on purpose.
 *.jsonl
 !examples/*.jsonl
+.vscode/
