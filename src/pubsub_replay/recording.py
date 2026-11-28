@@ -87,6 +87,7 @@ def write_recording(path: Path, events: Iterable[Event], *, raw: bool = False) -
     with path.open("w", encoding="utf-8") as f:
         for event in events:
             f.write(json.dumps(event_to_record(event, raw=raw), ensure_ascii=False) + "\n")
+            f.flush()  # a long tap can be stopped at any time; keep what is already recorded
             count += 1
     return count
 

@@ -21,15 +21,23 @@ pubsub-replay --help
 ## Usage
 
 ```bash
-# 1. Record: pull messages from a subscription into a file.
-#    Messages are not acked by default, so they stay in the subscription.
-#    Use a dedicated subscription, or other consumers will miss what you ack.
+# 1. See what the project has.
+pubsub-replay topics --project my-proj
+
+# 2. Tap a live topic: pick it from a numbered list (type text to filter), then trigger the flow in your app.
+#    A temporary subscription gets its own copy of each new message, so the running consumers lose nothing.
+#    It is deleted when you stop (Ctrl+C, --max, or --idle-timeout).
+pubsub-replay tap --project my-proj --redact email
+pubsub-replay tap course-events --project my-proj -o events.jsonl --max 20
+
+#    Or record from an existing subscription. Messages are not acked by default, so they stay there,
+#    but they are held back from that subscription's consumer until their ack deadline passes.
 pubsub-replay record projects/my-proj/subscriptions/debug-sub -o events.jsonl --max 50 --redact email
 
-# 2. Inspect, then edit events.jsonl in any editor.
+# 3. Inspect, then edit events.jsonl in any editor.
 pubsub-replay show events.jsonl
 
-# 3. Replay to a topic (in the emulator here) ...
+# 4. Replay to a topic (in the emulator here) ...
 pubsub-replay replay events.jsonl --topic projects/local/topics/courses --emulator localhost:8085
 
 # ... or POST straight to a push endpoint, three times each, in random order.
@@ -38,11 +46,21 @@ pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --dup
 
 | Command | Options |
 | --- | --- |
+| `topics` | `--project ID`, `--match TEXT`, `--emulator HOST:PORT` |
+| `tap [TOPIC]` | `--project ID`, `--match TEXT` (narrows the pick list), `-o FILE` (default `<topic>-<timestamp>.jsonl`), `--max N` (default 100), `--idle-timeout SEC` (default: until Ctrl+C), `--redact KEY`, `--raw`, `--emulator HOST:PORT` |
 | `record SUBSCRIPTION -o FILE` | `--max N` (default 100), `--ack`, `--idle-timeout SEC` (stop after N seconds without messages), `--redact KEY` (repeatable), `--raw`, `--emulator HOST:PORT` |
 | `show FILE` | `--width N` |
 | `replay FILE --topic T \| --push URL` | `--select 0,2-4`, `--duplicate N`, `--shuffle`, `--seed N`, `--delay SEC`, `--dry-run`, `--subscription NAME` (sent in push envelopes), `--emulator HOST:PORT` |
 
-The `--emulator` option sets `PUBSUB_EMULATOR_HOST`, so you can also export that variable instead.
+The `--emulator` option sets `PUBSUB_EMULATOR_HOST`, so you can also export that variable instead. When it is set,
+every command talks to the emulator, so unset it before working with a real project.
+
+`--project` defaults to `$GOOGLE_CLOUD_PROJECT`. Against real Pub/Sub, the commands use Application Default
+Credentials (`gcloud auth application-default login`). `topics` needs `pubsub.topics.list` and
+`pubsub.subscriptions.list` permissions, `tap` needs `roles/pubsub.editor` on the project to create and delete its
+subscription, and `record` needs `roles/pubsub.subscriber`. A tap subscription is named `pubsub-replay-tap-<topic>-<id>`
+and labeled `created-by=pubsub-replay-tap`. If it cannot be deleted, for example because the network dropped,
+Pub/Sub removes it after one day without activity. A tap only sees messages published after it starts.
 
 ## Recording format
 

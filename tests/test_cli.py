@@ -64,3 +64,70 @@ def test_replay_to_push_endpoint(tmp_path, push_endpoint, capsys):
 def test_errors_are_reported_without_a_traceback(tmp_path, capsys):
     assert main(["show", str(tmp_path / "missing.jsonl")]) == 1
     assert capsys.readouterr().err.startswith("error:")
+
+
+def topics_fixture():
+    from pubsub_replay.pubsub import SubscriptionInfo, TopicInfo
+
+    return [
+        TopicInfo(
+            "projects/p/topics/course-events",
+            [
+                SubscriptionInfo("projects/p/subscriptions/course-worker", "pull"),
+                SubscriptionInfo("projects/p/subscriptions/course-push", "push", "https://api/push"),
+            ],
+        ),
+        TopicInfo("projects/p/topics/user-events"),
+    ]
+
+
+def test_format_topics_shows_subscriptions_and_their_kind():
+    from pubsub_replay.cli import format_topics
+
+    assert format_topics(topics_fixture(), numbered=True) == (
+        "[1] course-events  (2 subscription(s))\n"
+        "        course-worker  [pull]\n"
+        "        course-push  [push -> https://api/push]\n"
+        "[2] user-events  (0 subscription(s))"
+    )
+
+
+def test_choose_topic_by_number_after_filtering(capsys):
+    from pubsub_replay.cli import choose_topic
+
+    answers = iter(["user", "1"])
+    chosen = choose_topic(topics_fixture(), ask=lambda prompt: next(answers))
+
+    assert chosen.name == "projects/p/topics/user-events"
+    # The second listing is the filtered one, renumbered from 1.
+    assert capsys.readouterr().out.rstrip().endswith("[1] user-events  (0 subscription(s))")
+
+
+def test_choose_topic_cancels_on_empty_answer():
+    from pubsub_replay.cli import choose_topic
+
+    assert choose_topic(topics_fixture(), ask=lambda prompt: "") is None
+
+
+def test_choose_topic_without_a_terminal_fails_clearly():
+    import pytest
+
+    from pubsub_replay.cli import choose_topic
+
+    def no_input(prompt):
+        raise EOFError
+
+    with pytest.raises(ValueError, match="pass TOPIC"):
+        choose_topic(topics_fixture(), ask=no_input)
+
+
+def test_tap_subscription_name_is_unique_and_valid():
+    import re
+
+    from pubsub_replay.pubsub import tap_subscription_name
+
+    first = tap_subscription_name("projects/p/topics/course events!")
+    second = tap_subscription_name("projects/p/topics/course events!")
+
+    assert first != second
+    assert re.fullmatch(r"projects/p/subscriptions/pubsub-replay-tap-course-events--[0-9a-f]{6}", first)

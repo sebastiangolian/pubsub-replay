@@ -1,29 +1,130 @@
-"""Command line interface: ``pubsub-replay record | show | replay``."""
+"""Command line interface: ``pubsub-replay topics | tap | record | show | replay``."""
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+from collections.abc import Callable, Iterable, Iterator
+from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import __version__
 from .push import DEFAULT_SUBSCRIPTION, PushSender
 from .recording import Event, iter_selected, preview, read_recording, redact_event, write_recording
 from .replay import build_plan, run_plan
 
+if TYPE_CHECKING:
+    from .pubsub import TopicInfo
+
+
+def _project(args: argparse.Namespace) -> str:
+    project = (
+        args.project or os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("CLOUDSDK_CORE_PROJECT")
+    )
+    if not project:
+        raise ValueError("pass --project (or set GOOGLE_CLOUD_PROJECT)")
+    return project
+
+
+def format_topics(topics: list[TopicInfo], numbered: bool = False) -> str:
+    from .pubsub import short_name
+
+    lines = []
+    for i, topic in enumerate(topics, start=1):
+        prefix = f"[{i}] " if numbered else ""
+        lines.append(f"{prefix}{short_name(topic.name)}  ({len(topic.subscriptions)} subscription(s))")
+        for sub in topic.subscriptions:
+            detail = f" -> {sub.detail}" if sub.detail else ""
+            lines.append(f"{' ' * len(prefix)}    {short_name(sub.name)}  [{sub.kind}{detail}]")
+    return "\n".join(lines)
+
+
+def choose_topic(topics: list[TopicInfo], ask: Callable[[str], str] = input) -> TopicInfo | None:
+    """Let the user pick a topic by number; any other text narrows the list. Empty input cancels."""
+    shown = topics
+    while True:
+        if not shown:
+            print("No topics match.")
+            shown = topics
+        print(format_topics(shown, numbered=True))
+        try:
+            answer = ask("\nTopic number to tap (text filters the list, Enter cancels): ").strip()
+        except EOFError:
+            raise ValueError("no topic chosen: pass TOPIC when not running in a terminal") from None
+        if not answer:
+            return None
+        if answer.isdigit() and 1 <= int(answer) <= len(shown):
+            return shown[int(answer) - 1]
+        shown = [t for t in topics if answer.lower() in t.name.lower()]
+
+
+def _redacted(events: Iterable[Event], keys: set[str]) -> Iterator[Event]:
+    return (redact_event(event, keys) for event in events)
+
+
+def _cmd_topics(args: argparse.Namespace) -> int:
+    from .pubsub import list_topics, use_emulator
+
+    use_emulator(args.emulator)
+    topics = [
+        t for t in list_topics(_project(args)) if not args.match or args.match.lower() in t.name.lower()
+    ]
+    print(format_topics(topics) if topics else "No topics found.")
+    return 0
+
+
+def _cmd_tap(args: argparse.Namespace) -> int:
+    from .pubsub import list_topics, pull_events, short_name, temporary_subscription, use_emulator
+
+    use_emulator(args.emulator)
+    if args.topic and args.topic.startswith("projects/"):
+        topic = args.topic
+    elif args.topic:
+        topic = f"projects/{_project(args)}/topics/{args.topic}"
+    else:
+        topics = [
+            t for t in list_topics(_project(args)) if not args.match or args.match.lower() in t.name.lower()
+        ]
+        if not topics:
+            raise ValueError("no topics found")
+        chosen = choose_topic(topics)
+        if chosen is None:
+            print("Cancelled.")
+            return 1
+        topic = chosen.name
+
+    out = args.out or Path(f"{short_name(topic)}-{datetime.now():%Y%m%d-%H%M%S}.jsonl")
+    recorded = 0
+
+    def progress(events: Iterable[Event]) -> Iterator[Event]:
+        nonlocal recorded
+        for event in events:
+            recorded += 1
+            print(f"  [{recorded}] {event.publish_time or '-'} {preview(event)}")
+            yield event
+
+    with temporary_subscription(topic) as subscription:
+        stop = f"{args.max} message(s)" + (f" or {args.idle_timeout:g}s idle" if args.idle_timeout else "")
+        print(f"Tapping {topic} via {short_name(subscription)}; stops after {stop} or Ctrl+C.")
+        events = pull_events(subscription, max_messages=args.max, ack=True, idle_timeout=args.idle_timeout)
+        try:
+            write_recording(out, progress(_redacted(events, set(args.redact or []))), raw=args.raw)
+        except KeyboardInterrupt:
+            pass
+    print(f"Recorded {recorded} message(s) to {out}; temporary subscription removed.")
+    return 0
+
 
 def _cmd_record(args: argparse.Namespace) -> int:
     from .pubsub import pull_events, use_emulator
 
     use_emulator(args.emulator)
-    keys = set(args.redact or [])
-    events = (
-        redact_event(event, keys)
-        for event in pull_events(
-            args.subscription, max_messages=args.max, ack=args.ack, idle_timeout=args.idle_timeout
-        )
+    events = pull_events(
+        args.subscription, max_messages=args.max, ack=args.ack, idle_timeout=args.idle_timeout
     )
-    count = write_recording(args.out, events, raw=args.raw)
+    count = write_recording(args.out, _redacted(events, set(args.redact or [])), raw=args.raw)
     print(f"Recorded {count} message(s) to {args.out}" + ("" if args.ack else " (not acked)"))
     return 0
 
@@ -67,6 +168,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
+
+    topics = commands.add_parser("topics", help="list the project's topics with their subscriptions")
+    topics.add_argument("--project", help="GCP project id (default: $GOOGLE_CLOUD_PROJECT)")
+    topics.add_argument("--match", metavar="TEXT", help="only topics whose name contains TEXT")
+    topics.add_argument("--emulator", metavar="HOST:PORT", help="use the Pub/Sub emulator at this address")
+    topics.set_defaults(func=_cmd_topics)
+
+    tap = commands.add_parser(
+        "tap",
+        help="record a topic through a temporary subscription, without taking messages from its consumers",
+    )
+    tap.add_argument("topic", nargs="?", help="topic name or full path; omit to pick from a list")
+    tap.add_argument("--project", help="GCP project id (default: $GOOGLE_CLOUD_PROJECT)")
+    tap.add_argument(
+        "--match", metavar="TEXT", help="when picking, only list topics whose name contains TEXT"
+    )
+    tap.add_argument("-o", "--out", type=Path, help="recording file (default: <topic>-<timestamp>.jsonl)")
+    tap.add_argument("--max", type=int, default=100, help="stop after this many messages (default: 100)")
+    tap.add_argument(
+        "--idle-timeout", type=float, help="stop after N seconds with no messages (default: wait for Ctrl+C)"
+    )
+    tap.add_argument(
+        "--redact", action="append", metavar="KEY", help="mask this attribute/JSON key (repeatable)"
+    )
+    tap.add_argument("--raw", action="store_true", help="store payloads as base64, byte for byte")
+    tap.add_argument("--emulator", metavar="HOST:PORT", help="use the Pub/Sub emulator at this address")
+    tap.set_defaults(func=_cmd_tap)
 
     record = commands.add_parser("record", help="pull messages from a subscription into a JSONL file")
     record.add_argument("subscription", help="projects/<project>/subscriptions/<name>")
@@ -122,6 +250,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
     except _expected_errors() as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

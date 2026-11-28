@@ -75,3 +75,53 @@ def test_record_then_replay_into_another_topic(tmp_path, pubsub):
     ]
     assert sorted(n for n, _ in received) == [0, 0, 1, 1, 2, 2]
     assert all(attrs == {"kind": "test"} for _, attrs in received)
+
+
+def test_topics_lists_topics_with_their_subscriptions(pubsub, capsys):
+    from pubsub_replay.cli import main
+
+    _, _, topic_with_subscription = pubsub
+    topic, subscription = topic_with_subscription()
+
+    assert main(["topics", "--project", PROJECT, "--match", topic.rsplit("/", 1)[-1]]) == 0
+
+    out = capsys.readouterr().out
+    assert f"{topic.rsplit('/', 1)[-1]}  (1 subscription(s))" in out
+    assert f"{subscription.rsplit('/', 1)[-1]}  [pull]" in out
+
+
+def test_tap_records_new_messages_and_removes_its_subscription(tmp_path, pubsub):
+    import threading
+    import time
+
+    from pubsub_replay.cli import main
+    from pubsub_replay.pubsub import TAP_PREFIX
+
+    publisher, subscriber, topic_with_subscription = pubsub
+    topic, consumer_sub = topic_with_subscription()
+    recording = tmp_path / "tap.jsonl"
+    result = {}
+    tap = threading.Thread(
+        target=lambda: result.setdefault(
+            "code", main(["tap", topic, "-o", str(recording), "--max", "2", "--idle-timeout", "20"])
+        )
+    )
+    tap.start()
+
+    def tap_subscriptions():
+        return [s for s in publisher.list_topic_subscriptions(request={"topic": topic}) if TAP_PREFIX in s]
+
+    deadline = time.monotonic() + 10
+    while not tap_subscriptions():
+        assert time.monotonic() < deadline, "tap did not create its subscription"
+        time.sleep(0.1)
+    for i in range(2):
+        publisher.publish(topic, json.dumps({"n": i}).encode()).result()
+    tap.join(timeout=30)
+
+    assert result == {"code": 0}
+    assert [json.loads(line)["data"] for line in recording.read_text().splitlines()] == [{"n": 0}, {"n": 1}]
+    assert tap_subscriptions() == []
+    # The existing consumer still gets every message: tapping took nothing from it.
+    response = subscriber.pull(request={"subscription": consumer_sub, "max_messages": 10}, timeout=10)
+    assert sorted(json.loads(m.message.data)["n"] for m in response.received_messages) == [0, 1]
