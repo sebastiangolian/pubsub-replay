@@ -1,7 +1,11 @@
+import argparse
 import base64
 import json
 
-from pubsub_replay.cli import main
+import pytest
+
+from pubsub_replay import pubsub
+from pubsub_replay.cli import _cmd_cleanup, _use_region, main
 
 
 def write(path, *records):
@@ -32,6 +36,19 @@ def test_replay_dry_run_sends_nothing(tmp_path, capsys):
     assert main(["replay", file, "--topic", "projects/p/topics/t", "--dry-run", "--duplicate", "2"]) == 0
 
     assert capsys.readouterr().out.count("would send") == 4
+
+
+def test_replay_dry_run_to_a_topic_names_the_attributes_it_leaves_out(tmp_path, capsys):
+    file = write(
+        tmp_path / "events.jsonl",
+        {"attributes": {"event": "x", "googclient_schemaname": "s"}, "encoding": "text", "data": "a"},
+    )
+
+    assert main(["replay", file, "--topic", "projects/p/topics/t", "--dry-run"]) == 0
+    assert "(leaving out reserved attributes: googclient_schemaname)" in capsys.readouterr().out
+
+    assert main(["replay", file, "--push", "http://localhost:1/push", "--dry-run"]) == 0
+    assert "reserved" not in capsys.readouterr().out
 
 
 def test_replay_to_push_endpoint(tmp_path, push_endpoint, capsys):
@@ -131,3 +148,70 @@ def test_tap_subscription_name_is_unique_and_valid():
 
     assert first != second
     assert re.fullmatch(r"projects/p/subscriptions/pubsub-replay-tap-course-events--[0-9a-f]{6}", first)
+
+
+@pytest.fixture
+def detected_regions(monkeypatch):
+    asked = []
+    monkeypatch.setattr(pubsub, "_api_endpoint", None)
+    monkeypatch.delenv("PUBSUB_EMULATOR_HOST", raising=False)
+    monkeypatch.setattr(pubsub, "required_region", lambda topic: asked.append(topic) or "europe-west3")
+    return asked
+
+
+def test_region_is_detected_from_the_topic(detected_regions, capsys):
+    _use_region(argparse.Namespace(region=None), "projects/p/topics/orders")
+
+    assert detected_regions == ["projects/p/topics/orders"]
+    assert pubsub._api_endpoint == "europe-west3-pubsub.googleapis.com:443"
+    assert "orders only accepts publish and pull in europe-west3" in capsys.readouterr().out
+
+
+def test_region_option_wins_over_detection(detected_regions):
+    _use_region(argparse.Namespace(region="europe-west1"), "projects/p/topics/orders")
+
+    assert detected_regions == []
+    assert pubsub._api_endpoint == "europe-west1-pubsub.googleapis.com:443"
+
+
+def test_region_is_not_detected_against_the_emulator(detected_regions, monkeypatch):
+    monkeypatch.setenv("PUBSUB_EMULATOR_HOST", "localhost:8085")
+
+    _use_region(argparse.Namespace(region=None), "projects/p/topics/orders")
+
+    assert detected_regions == []
+    assert pubsub._api_endpoint is None
+
+
+@pytest.fixture
+def tap_leftovers(monkeypatch):
+    deleted = []
+    names = ["projects/p/subscriptions/pubsub-replay-tap-orders-1a2b3c"]
+    monkeypatch.setattr(pubsub, "list_tap_subscriptions", lambda project: list(names))
+    monkeypatch.setattr(pubsub, "delete_subscriptions", deleted.extend)
+    return names, deleted
+
+
+@pytest.mark.parametrize(("answer", "code", "deletes"), [("y", 0, True), ("", 1, False), ("no", 1, False)])
+def test_cleanup_deletes_tap_subscriptions_only_when_confirmed(tap_leftovers, answer, code, deletes):
+    names, deleted = tap_leftovers
+    args = argparse.Namespace(project="p", yes=False, emulator=None)
+
+    assert _cmd_cleanup(args, ask=lambda prompt: answer) == code
+    assert deleted == (names if deletes else [])
+
+
+def test_cleanup_with_yes_does_not_ask(tap_leftovers):
+    names, deleted = tap_leftovers
+
+    assert main(["cleanup", "--project", "p", "--yes"]) == 0
+    assert deleted == names
+
+
+def test_cleanup_without_a_terminal_needs_yes(tap_leftovers, capsys):
+    def no_input(prompt):
+        raise EOFError
+
+    with pytest.raises(ValueError, match="pass --yes"):
+        _cmd_cleanup(argparse.Namespace(project="p", yes=False, emulator=None), ask=no_input)
+    assert tap_leftovers[1] == []

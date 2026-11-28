@@ -1,4 +1,4 @@
-"""Command line interface: ``pubsub-replay topics | tap | record | show | replay``."""
+"""Command line interface: ``pubsub-replay topics | tap | cleanup | record | show | replay``."""
 
 from __future__ import annotations
 
@@ -60,6 +60,20 @@ def choose_topic(topics: list[TopicInfo], ask: Callable[[str], str] = input) -> 
         shown = [t for t in topics if answer.lower() in t.name.lower()]
 
 
+def _use_region(args: argparse.Namespace, topic: str | None) -> None:
+    """Use ``--region``, or the region ``topic``'s storage policy enforces for publish and pull."""
+    from .pubsub import required_region, short_name, use_region
+
+    region = args.region
+    if not region and topic and not os.environ.get("PUBSUB_EMULATOR_HOST"):
+        region = required_region(topic)
+        if region:
+            print(
+                f"{short_name(topic)} only accepts publish and pull in {region}; using its regional endpoint."
+            )
+    use_region(region)
+
+
 def _redacted(events: Iterable[Event], keys: set[str]) -> Iterator[Event]:
     return (redact_event(event, keys) for event in events)
 
@@ -94,6 +108,7 @@ def _cmd_tap(args: argparse.Namespace) -> int:
             print("Cancelled.")
             return 1
         topic = chosen.name
+    _use_region(args, topic)
 
     out = args.out or Path(f"{short_name(topic)}-{datetime.now():%Y%m%d-%H%M%S}.jsonl")
     recorded = 0
@@ -117,10 +132,33 @@ def _cmd_tap(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_record(args: argparse.Namespace) -> int:
-    from .pubsub import pull_events, use_emulator
+def _cmd_cleanup(args: argparse.Namespace, ask: Callable[[str], str] = input) -> int:
+    from .pubsub import delete_subscriptions, list_tap_subscriptions, use_emulator
 
     use_emulator(args.emulator)
+    names = list_tap_subscriptions(_project(args))
+    if not names:
+        print("No tap subscriptions found.")
+        return 0
+    print("\n".join(names))
+    if not args.yes:
+        try:
+            answer = ask(f"\nDelete {len(names)} subscription(s)? [y/N] ").strip().lower()
+        except EOFError:
+            raise ValueError("not confirmed: pass --yes when not running in a terminal") from None
+        if answer not in ("y", "yes"):
+            print("Nothing deleted.")
+            return 1
+    delete_subscriptions(names)
+    print(f"Deleted {len(names)} subscription(s).")
+    return 0
+
+
+def _cmd_record(args: argparse.Namespace) -> int:
+    from .pubsub import pull_events, subscription_topic, use_emulator
+
+    use_emulator(args.emulator)
+    _use_region(args, None if args.region else subscription_topic(args.subscription))
     events = pull_events(
         args.subscription, max_messages=args.max, ack=args.ack, idle_timeout=args.idle_timeout
     )
@@ -147,8 +185,12 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         print(f"[{i + 1}/{len(plan)}] {event.message_id or '-'}: {result}")
 
     if args.dry_run:
+        from .pubsub import publishable_attributes
+
         for i, event in enumerate(plan):
-            report(i, event, f"would send {preview(event)}")
+            dropped = publishable_attributes(event.attributes)[1] if args.topic else []
+            note = f" (leaving out reserved attributes: {', '.join(dropped)})" if dropped else ""
+            report(i, event, f"would send {preview(event)}{note}")
         return 0
 
     if args.push:
@@ -157,6 +199,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         from .pubsub import TopicPublisher, use_emulator
 
         use_emulator(args.emulator)
+        _use_region(args, args.topic)
         sender = TopicPublisher(args.topic)
     run_plan(plan, sender, delay=args.delay, report=report)
     return 0
@@ -194,7 +237,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tap.add_argument("--raw", action="store_true", help="store payloads as base64, byte for byte")
     tap.add_argument("--emulator", metavar="HOST:PORT", help="use the Pub/Sub emulator at this address")
+    tap.add_argument(
+        "--region", help="use this region's endpoint (default: the one the topic's storage policy enforces)"
+    )
     tap.set_defaults(func=_cmd_tap)
+
+    cleanup = commands.add_parser(
+        "cleanup", help="delete subscriptions that tap left behind, e.g. after it was killed"
+    )
+    cleanup.add_argument("--project", help="GCP project id (default: $GOOGLE_CLOUD_PROJECT)")
+    cleanup.add_argument("--yes", action="store_true", help="delete without asking")
+    cleanup.add_argument("--emulator", metavar="HOST:PORT", help="use the Pub/Sub emulator at this address")
+    cleanup.set_defaults(func=_cmd_cleanup)
 
     record = commands.add_parser("record", help="pull messages from a subscription into a JSONL file")
     record.add_argument("subscription", help="projects/<project>/subscriptions/<name>")
@@ -211,6 +265,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     record.add_argument("--raw", action="store_true", help="store payloads as base64, byte for byte")
     record.add_argument("--emulator", metavar="HOST:PORT", help="use the Pub/Sub emulator at this address")
+    record.add_argument(
+        "--region", help="use this region's endpoint (default: the one the topic's storage policy enforces)"
+    )
     record.set_defaults(func=_cmd_record)
 
     show = commands.add_parser("show", help="list the messages in a recording")
@@ -233,6 +290,9 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--delay", type=float, default=0.0, metavar="SEC", help="pause between messages")
     replay.add_argument("--dry-run", action="store_true", help="print what would be sent")
     replay.add_argument("--emulator", metavar="HOST:PORT", help="use the Pub/Sub emulator at this address")
+    replay.add_argument(
+        "--region", help="use this region's endpoint (default: the one the topic's storage policy enforces)"
+    )
     replay.set_defaults(func=_cmd_replay)
     return parser
 

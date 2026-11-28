@@ -30,6 +30,9 @@ pubsub-replay topics --project my-proj
 pubsub-replay tap --project my-proj --redact email
 pubsub-replay tap course-events --project my-proj -o events.jsonl --max 20
 
+#    If a tap was killed before it could clean up, delete what it left behind.
+pubsub-replay cleanup --project my-proj
+
 #    Or record from an existing subscription. Messages are not acked by default, so they stay there,
 #    but they are held back from that subscription's consumer until their ack deadline passes.
 pubsub-replay record projects/my-proj/subscriptions/debug-sub -o events.jsonl --max 50 --redact email
@@ -47,10 +50,11 @@ pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --dup
 | Command | Options |
 | --- | --- |
 | `topics` | `--project ID`, `--match TEXT`, `--emulator HOST:PORT` |
-| `tap [TOPIC]` | `--project ID`, `--match TEXT` (narrows the pick list), `-o FILE` (default `<topic>-<timestamp>.jsonl`), `--max N` (default 100), `--idle-timeout SEC` (default: until Ctrl+C), `--redact KEY`, `--raw`, `--emulator HOST:PORT` |
-| `record SUBSCRIPTION -o FILE` | `--max N` (default 100), `--ack`, `--idle-timeout SEC` (stop after N seconds without messages), `--redact KEY` (repeatable), `--raw`, `--emulator HOST:PORT` |
+| `tap [TOPIC]` | `--project ID`, `--match TEXT` (narrows the pick list), `-o FILE` (default `<topic>-<timestamp>.jsonl`), `--max N` (default 100), `--idle-timeout SEC` (default: until Ctrl+C), `--redact KEY`, `--raw`, `--region R`, `--emulator HOST:PORT` |
+| `cleanup` | `--project ID`, `--yes` (do not ask), `--emulator HOST:PORT` |
+| `record SUBSCRIPTION -o FILE` | `--max N` (default 100), `--ack`, `--idle-timeout SEC` (stop after N seconds without messages), `--redact KEY` (repeatable), `--raw`, `--region R`, `--emulator HOST:PORT` |
 | `show FILE` | `--width N` |
-| `replay FILE --topic T \| --push URL` | `--select 0,2-4`, `--duplicate N`, `--shuffle`, `--seed N`, `--delay SEC`, `--dry-run`, `--subscription NAME` (sent in push envelopes), `--emulator HOST:PORT` |
+| `replay FILE --topic T \| --push URL` | `--select 0,2-4`, `--duplicate N`, `--shuffle`, `--seed N`, `--delay SEC`, `--dry-run`, `--subscription NAME` (sent in push envelopes), `--region R`, `--emulator HOST:PORT` |
 
 The `--emulator` option sets `PUBSUB_EMULATOR_HOST`, so you can also export that variable instead. When it is set,
 every command talks to the emulator, so unset it before working with a real project.
@@ -59,8 +63,23 @@ every command talks to the emulator, so unset it before working with a real proj
 Credentials (`gcloud auth application-default login`). `topics` needs `pubsub.topics.list` and
 `pubsub.subscriptions.list` permissions, `tap` needs `roles/pubsub.editor` on the project to create and delete its
 subscription, and `record` needs `roles/pubsub.subscriber`. A tap subscription is named `pubsub-replay-tap-<topic>-<id>`
-and labeled `created-by=pubsub-replay-tap`. If it cannot be deleted, for example because the network dropped,
-Pub/Sub removes it after one day without activity. A tap only sees messages published after it starts.
+and labeled `created-by=pubsub-replay-tap`. If it cannot be deleted, for example because the process was killed,
+Pub/Sub removes it after one day without activity, or `cleanup` removes it right away. A tap only sees messages
+published after it starts.
+
+### Regional endpoints
+
+A topic whose message storage policy enforces it in transit accepts publish and pull only through the regional
+endpoint of an allowed region, e.g. `europe-west3-pubsub.googleapis.com`. `tap`, `record` and `replay --topic` read
+the topic's policy and switch to that endpoint on their own, and say so. Reading the policy needs
+`pubsub.topics.get` (and `pubsub.subscriptions.get` for `record`); without them, pass `--region` yourself.
+
+### Topics with a schema
+
+Pub/Sub adds `googclient_schemaname`, `googclient_schemaencoding` and `googclient_schemarevisionid` to messages of
+topics with a schema, and they end up in the recording. It rejects attribute keys that start with `goog` on
+publish, so `replay --topic` leaves them out and lists them in its output. `--push` still sends them, as real push
+deliveries do. Binary (protobuf or Avro) payloads are stored as base64 for now.
 
 ## Recording format
 

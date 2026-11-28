@@ -125,3 +125,42 @@ def test_tap_records_new_messages_and_removes_its_subscription(tmp_path, pubsub)
     # The existing consumer still gets every message: tapping took nothing from it.
     response = subscriber.pull(request={"subscription": consumer_sub, "max_messages": 10}, timeout=10)
     assert sorted(json.loads(m.message.data)["n"] for m in response.received_messages) == [0, 1]
+
+
+def test_cleanup_removes_subscriptions_left_by_tap(pubsub):
+    from pubsub_replay.cli import main
+    from pubsub_replay.pubsub import tap_subscription_name
+
+    publisher, subscriber, topic_with_subscription = pubsub
+    topic, consumer_sub = topic_with_subscription()
+    leftover = tap_subscription_name(topic)
+    subscriber.create_subscription(request={"name": leftover, "topic": topic})
+
+    assert main(["cleanup", "--project", PROJECT, "--yes"]) == 0
+
+    remaining = list(publisher.list_topic_subscriptions(request={"topic": topic}))
+    assert remaining == [consumer_sub]
+
+
+def test_replay_to_a_topic_leaves_out_reserved_attributes(tmp_path, pubsub, capsys):
+    from pubsub_replay.cli import main
+
+    _, subscriber, topic_with_subscription = pubsub
+    topic, subscription = topic_with_subscription()
+    recording = tmp_path / "events.jsonl"
+    recording.write_text(
+        json.dumps(
+            {
+                "attributes": {"event": "x", "googclient_schemaname": "projects/p/schemas/s"},
+                "encoding": "text",
+                "data": "hello",
+            }
+        )
+        + "\n"
+    )
+
+    assert main(["replay", str(recording), "--topic", topic]) == 0
+
+    assert "left out reserved attributes: googclient_schemaname" in capsys.readouterr().out
+    response = subscriber.pull(request={"subscription": subscription, "max_messages": 1}, timeout=10)
+    assert [dict(m.message.attributes) for m in response.received_messages] == [{"event": "x"}]
