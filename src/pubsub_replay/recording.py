@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -28,7 +29,7 @@ from .redaction import REDACTED, Keys, redact_json, redact_text
 from .schemas import CODECS, Schema, redact_binary, redact_schema_json
 
 
-@dataclass
+@dataclass(slots=True)  # a recording can hold hundreds of thousands
 class Event:
     data: bytes
     attributes: dict[str, str] = field(default_factory=dict)
@@ -247,32 +248,40 @@ def _schema_body(schema: Schema) -> dict[str, str]:
 
 
 def _lacks_final_newline(path: Path) -> bool:
-    return path.exists() and path.read_bytes()[-1:] not in (b"", b"\n")
+    if not path.exists() or not path.stat().st_size:
+        return False
+    with path.open("rb") as f:
+        f.seek(-1, os.SEEK_END)
+        return f.read(1) != b"\n"
 
 
 def read_recording(path: str | Path) -> list[Event]:
     path = Path(path)
+    schemas: dict[str, Schema] = {}
+    events: list[Event | None] = []
+    # In a file put together by hand a schema may come after its messages. They wait here for the end.
+    waiting: list[tuple[int, int, dict[str, Any]]] = []
     try:
-        lines = path.read_text(encoding="utf-8").split("\n")
+        with path.open(encoding="utf-8") as lines:
+            for line_no, line in enumerate(lines, start=1):
+                if not line.strip() or line.lstrip().startswith("//"):
+                    continue
+                with _naming_the_line(path, line_no):
+                    record = json.loads(line)
+                    if isinstance(record, dict) and "definition" in record:
+                        schema = _record_to_schema(record)
+                        schemas[schema.name] = schema
+                    elif isinstance(record, dict) and str(record.get("schema") or "") not in {"", *schemas}:
+                        waiting.append((line_no, len(events), record))
+                        events.append(None)
+                    else:
+                        events.append(record_to_event(record, schemas))
     except UnicodeDecodeError:
         raise ValueError(f"{path} is not a recording: it is not UTF-8 text") from None
-    schemas: dict[str, Schema] = {}
-    records = []
-    for line_no, line in enumerate(lines, start=1):
-        if not line.strip() or line.lstrip().startswith("//"):
-            continue
+    for line_no, index, record in waiting:
         with _naming_the_line(path, line_no):
-            record = json.loads(line)
-            if isinstance(record, dict) and "definition" in record:
-                schema = _record_to_schema(record)
-                schemas[schema.name] = schema
-            else:
-                records.append((line_no, record))
-    events = []
-    for line_no, record in records:
-        with _naming_the_line(path, line_no):
-            events.append(record_to_event(record, schemas))
-    return events
+            events[index] = record_to_event(record, schemas)
+    return [event for event in events if event is not None]
 
 
 @contextmanager
@@ -323,12 +332,15 @@ def redact_event(
 
 def printable(text: str) -> str:
     """Escape line breaks and control characters, which could otherwise garble or control the terminal."""
+    if text.isprintable():
+        return text
     return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in text)
 
 
 def preview(event: Event, width: int = 60) -> str:
     encoding, value = event_payload(event)
-    text = printable(value if encoding in ("text", "base64") else json.dumps(value, ensure_ascii=False))
+    text = value if encoding in ("text", "base64") else json.dumps(value, ensure_ascii=False)
+    text = printable(text[: width + 1])  # escaping only makes it longer
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
