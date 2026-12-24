@@ -12,7 +12,16 @@ from typing import TYPE_CHECKING
 
 from . import __version__
 from .push import DEFAULT_SUBSCRIPTION, PushSender
-from .recording import Event, iter_selected, preview, read_recording, redact_event, write_recording
+from .recording import (
+    Event,
+    can_redact,
+    check_output,
+    iter_selected,
+    preview,
+    read_recording,
+    redact_event,
+    write_recording,
+)
 from .replay import build_plan, run_plan
 
 if TYPE_CHECKING:
@@ -75,7 +84,17 @@ def _use_region(args: argparse.Namespace, topic: str | None) -> None:
 
 
 def _redacted(events: Iterable[Event], keys: set[str]) -> Iterator[Event]:
-    return (redact_event(event, keys) for event in events)
+    unread = 0
+    try:
+        for event in events:
+            unread += bool(keys) and not can_redact(event)
+            yield redact_event(event, keys)
+    finally:
+        if unread:
+            print(
+                f"warning: {unread} message(s) have a payload that is not JSON; --redact did not look inside",
+                file=sys.stderr,
+            )
 
 
 def _cmd_topics(args: argparse.Namespace) -> int:
@@ -92,6 +111,8 @@ def _cmd_topics(args: argparse.Namespace) -> int:
 def _cmd_tap(args: argparse.Namespace) -> int:
     from .pubsub import list_topics, pull_events, short_name, temporary_subscription, use_emulator
 
+    if args.out:
+        check_output(args.out, append=args.append, overwrite=args.overwrite)
     use_emulator(args.emulator)
     if args.topic and args.topic.startswith("projects/"):
         topic = args.topic
@@ -125,10 +146,11 @@ def _cmd_tap(args: argparse.Namespace) -> int:
         print(f"Tapping {topic} via {short_name(subscription)}; stops after {stop} or Ctrl+C.")
         events = pull_events(subscription, max_messages=args.max, ack=True, idle_timeout=args.idle_timeout)
         try:
-            write_recording(out, progress(_redacted(events, set(args.redact or []))), raw=args.raw)
+            redacted = _redacted(events, set(args.redact or []))
+            write_recording(out, progress(redacted), raw=args.raw, append=args.append)
         except KeyboardInterrupt:
             pass
-    print(f"Recorded {recorded} message(s) to {out}; temporary subscription removed.")
+    print(f"{_recorded(recorded, out)}; temporary subscription removed.")
     return 0
 
 
@@ -154,16 +176,22 @@ def _cmd_cleanup(args: argparse.Namespace, ask: Callable[[str], str] = input) ->
     return 0
 
 
+def _recorded(count: int, out: Path) -> str:
+    return f"Recorded {count} message(s) to {out}" if count else f"No messages came; {out} was not written"
+
+
 def _cmd_record(args: argparse.Namespace) -> int:
     from .pubsub import pull_events, subscription_topic, use_emulator
 
+    check_output(args.out, append=args.append, overwrite=args.overwrite)
     use_emulator(args.emulator)
     _use_region(args, None if args.region else subscription_topic(args.subscription))
     events = pull_events(
         args.subscription, max_messages=args.max, ack=args.ack, idle_timeout=args.idle_timeout
     )
-    count = write_recording(args.out, _redacted(events, set(args.redact or [])), raw=args.raw)
-    print(f"Recorded {count} message(s) to {args.out}" + ("" if args.ack else " (not acked)"))
+    redacted = _redacted(events, set(args.redact or []))
+    count = write_recording(args.out, redacted, raw=args.raw, append=args.append)
+    print(_recorded(count, args.out) + (" (not acked)" if count and not args.ack else ""))
     return 0
 
 
@@ -205,6 +233,26 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def seconds(text: str) -> float:
+    value = float(text)
+    if not 0 <= value < float("inf"):
+        raise argparse.ArgumentTypeError("must be 0 or more seconds")
+    return value
+
+
+def _add_existing_file_options(command: argparse.ArgumentParser) -> None:
+    group = command.add_mutually_exclusive_group()
+    group.add_argument("--append", action="store_true", help="add to the file if it already exists")
+    group.add_argument("--overwrite", action="store_true", help="replace the file if it already exists")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pubsub-replay", description="Record, inspect and replay Google Cloud Pub/Sub messages."
@@ -228,9 +276,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--match", metavar="TEXT", help="when picking, only list topics whose name contains TEXT"
     )
     tap.add_argument("-o", "--out", type=Path, help="recording file (default: <topic>-<timestamp>.jsonl)")
-    tap.add_argument("--max", type=int, default=100, help="stop after this many messages (default: 100)")
+    _add_existing_file_options(tap)
+    tap.add_argument("--max", type=positive_int, default=100, help="stop after N messages (default: 100)")
     tap.add_argument(
-        "--idle-timeout", type=float, help="stop after N seconds with no messages (default: wait for Ctrl+C)"
+        "--idle-timeout",
+        type=seconds,
+        help="stop after N seconds without messages (default: Ctrl+C)",
     )
     tap.add_argument(
         "--redact", action="append", metavar="KEY", help="mask this attribute/JSON key (repeatable)"
@@ -253,12 +304,13 @@ def build_parser() -> argparse.ArgumentParser:
     record = commands.add_parser("record", help="pull messages from a subscription into a JSONL file")
     record.add_argument("subscription", help="projects/<project>/subscriptions/<name>")
     record.add_argument("-o", "--out", type=Path, required=True, help="recording file to write")
-    record.add_argument("--max", type=int, default=100, help="stop after this many messages (default: 100)")
+    _add_existing_file_options(record)
+    record.add_argument("--max", type=positive_int, default=100, help="stop after N messages (default: 100)")
     record.add_argument(
         "--ack", action="store_true", help="ack recorded messages (default: leave them in place)"
     )
     record.add_argument(
-        "--idle-timeout", type=float, default=5.0, help="stop after N seconds with no messages"
+        "--idle-timeout", type=seconds, default=5.0, help="stop after N seconds with no messages"
     )
     record.add_argument(
         "--redact", action="append", metavar="KEY", help="mask this attribute/JSON key (repeatable)"
@@ -272,7 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     show = commands.add_parser("show", help="list the messages in a recording")
     show.add_argument("file", type=Path)
-    show.add_argument("--width", type=int, default=100, help="payload preview width")
+    show.add_argument("--width", type=positive_int, default=100, help="payload preview width")
     show.set_defaults(func=_cmd_show)
 
     replay = commands.add_parser("replay", help="send a recording to a topic or a push endpoint")
@@ -283,11 +335,15 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument(
         "--subscription", default=DEFAULT_SUBSCRIPTION, help="subscription name in push envelopes"
     )
-    replay.add_argument("--select", metavar="0,2-4", help="replay only these messages (0-based, see `show`)")
-    replay.add_argument("--duplicate", type=int, default=1, metavar="N", help="send each message N times")
+    replay.add_argument(
+        "--select", metavar="0,2-4,7-", help="replay only these messages (numbered as in `show`)"
+    )
+    replay.add_argument(
+        "--duplicate", type=positive_int, default=1, metavar="N", help="send each message N times"
+    )
     replay.add_argument("--shuffle", action="store_true", help="send in random order")
     replay.add_argument("--seed", type=int, help="seed for --shuffle, to repeat the same order")
-    replay.add_argument("--delay", type=float, default=0.0, metavar="SEC", help="pause between messages")
+    replay.add_argument("--delay", type=seconds, default=0.0, metavar="SEC", help="pause between messages")
     replay.add_argument("--dry-run", action="store_true", help="print what would be sent")
     replay.add_argument("--emulator", metavar="HOST:PORT", help="use the Pub/Sub emulator at this address")
     replay.add_argument(
@@ -313,6 +369,9 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)
         return 130
+    except BrokenPipeError:  # e.g. `pubsub-replay show events.jsonl | head`
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
     except _expected_errors() as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

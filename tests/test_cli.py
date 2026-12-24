@@ -1,11 +1,14 @@
 import argparse
 import base64
 import json
+import subprocess
+import sys
 
 import pytest
 
 from pubsub_replay import pubsub
 from pubsub_replay.cli import _cmd_cleanup, _use_region, main
+from pubsub_replay.recording import Event, read_recording
 
 
 def write(path, *records):
@@ -215,3 +218,80 @@ def test_cleanup_without_a_terminal_needs_yes(tap_leftovers, capsys):
     with pytest.raises(ValueError, match="pass --yes"):
         _cmd_cleanup(argparse.Namespace(project="p", yes=False, emulator=None), ask=no_input)
     assert tap_leftovers[1] == []
+
+
+@pytest.fixture
+def pulled(monkeypatch):
+    """Replace the Pub/Sub side of ``record`` with a list of events (or an exception to raise)."""
+    events = []
+
+    def pull(subscription, **options):
+        for event in events:
+            if isinstance(event, Exception):
+                raise event
+            yield event
+
+    monkeypatch.setenv("PUBSUB_EMULATOR_HOST", "localhost:1")
+    monkeypatch.setattr(pubsub, "subscription_topic", lambda subscription: None)
+    monkeypatch.setattr(pubsub, "pull_events", pull)
+    return events
+
+
+def test_record_does_not_replace_a_recording_unless_told_to(tmp_path, pulled, capsys):
+    pulled.append(Event(b"new"))
+    out = tmp_path / "events.jsonl"
+    out.write_text('{"data": "old"}\n')
+
+    assert main(["record", "projects/p/subscriptions/s", "-o", str(out)]) == 1
+    assert "--append or --overwrite" in capsys.readouterr().err
+    assert [e.data for e in read_recording(out)] == [b"old"]
+
+    assert main(["record", "projects/p/subscriptions/s", "-o", str(out), "--append"]) == 0
+    assert [e.data for e in read_recording(out)] == [b"old", b"new"]
+
+    assert main(["record", "projects/p/subscriptions/s", "-o", str(out), "--overwrite"]) == 0
+    assert [e.data for e in read_recording(out)] == [b"new"]
+
+
+def test_record_that_fails_keeps_the_file_even_with_overwrite(tmp_path, pulled):
+    pulled.append(ValueError("no such subscription"))
+    out = tmp_path / "events.jsonl"
+    out.write_text('{"data": "old"}\n')
+
+    assert main(["record", "projects/p/subscriptions/s", "-o", str(out), "--overwrite"]) == 1
+    assert [e.data for e in read_recording(out)] == [b"old"]
+
+
+def test_record_without_messages_says_so(tmp_path, pulled, capsys):
+    out = tmp_path / "events.jsonl"
+
+    assert main(["record", "projects/p/subscriptions/s", "-o", str(out)]) == 0
+
+    assert "No messages came" in capsys.readouterr().out
+    assert not out.exists()
+
+
+def test_record_warns_when_redact_cannot_read_a_payload(tmp_path, pulled, capsys):
+    pulled.extend([Event(b'{"email": "a@b.pl"}'), Event(b"\x0a\xffa@b.pl")])
+    out = tmp_path / "events.jsonl"
+
+    assert main(["record", "projects/p/subscriptions/s", "-o", str(out), "--redact", "email"]) == 0
+
+    assert "1 message(s) have a payload that is not JSON" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("option", [["--duplicate", "0"], ["--delay", "-1"], ["--delay", "nan"]])
+def test_numbers_that_make_no_sense_are_refused(option, capsys):
+    with pytest.raises(SystemExit):
+        main(["replay", "events.jsonl", "--topic", "projects/p/topics/t", *option])
+    assert "must be" in capsys.readouterr().err
+
+
+def test_show_into_a_closed_pipe_ends_quietly(tmp_path):
+    file = write(tmp_path / "events.jsonl", *[{"data": "x" * 90}] * 5000)
+    command = [sys.executable, "-m", "pubsub_replay.cli", "show", file]
+
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        process.stdout.readline()
+        process.stdout.close()
+        assert process.stderr.read() == b""
