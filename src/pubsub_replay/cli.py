@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import signal
@@ -12,6 +13,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from textwrap import indent
 from typing import TYPE_CHECKING, Any
 
 from . import __version__
@@ -22,9 +24,12 @@ from .recording import (
     Event,
     can_redact,
     check_output,
+    event_payload,
     preview,
+    printable,
     read_recording,
     redact_event,
+    selected_indexes,
     write_recording,
 )
 from .replay import Delivery, RetryPolicy, deliver
@@ -196,18 +201,32 @@ def _stop_on_termination() -> Iterator[None]:
             signal.signal(s, handler)
 
 
+def _ago(started: datetime | None) -> str:
+    if started is None:
+        return "start unknown"
+    minutes = max(0, int((datetime.now(UTC) - started).total_seconds() // 60))
+    return (
+        f"started {minutes // 60} h {minutes % 60} min ago" if minutes >= 60 else f"started {minutes} min ago"
+    )
+
+
 def _cmd_cleanup(args: argparse.Namespace, ask: Callable[[str], str] = input) -> int:
     from .pubsub import connect, delete_subscriptions, list_tap_subscriptions
 
     connect(args.emulator)
-    names = list_tap_subscriptions(_project(args))
-    if not names:
+    taps = list_tap_subscriptions(_project(args))
+    if not taps:
         print("No tap subscriptions found.")
         return 0
-    print("\n".join(names))
+    for tap in taps:
+        print(f"{tap.name}  ({_ago(tap.started)})")
+    names = [tap.name for tap in taps]
     if not args.yes:
         try:
-            answer = ask(f"\nDelete {len(names)} subscription(s)? [y/N] ").strip().lower()
+            question = (
+                f"Delete {len(names)} subscription(s)? This ends taps that are still running, also other"
+            )
+            answer = ask(f"\n{question} people's. [y/N] ").strip().lower()
         except EOFError:
             raise ValueError("not confirmed: pass --yes when not running in a terminal") from None
         if answer not in ("y", "yes"):
@@ -238,12 +257,25 @@ def _cmd_record(args: argparse.Namespace) -> int:
 
 def _cmd_show(args: argparse.Namespace) -> int:
     events = read_recording(args.file)
-    for i, event in enumerate(events):
-        key = f" key={event.ordering_key}" if event.ordering_key else ""
+    indexes = list(selected_indexes(events, args.select))
+    for i in indexes:
+        event = events[i]
+        id_ = f" id={printable(event.message_id)}" if event.message_id else ""
+        key = f" key={printable(event.ordering_key)}" if event.ordering_key else ""
         attrs = f" attrs={event.attributes}" if event.attributes else ""
-        print(f"[{i}] {event.publish_time or '-'}{key}{attrs}\n    {preview(event, args.width)}")
-    print(f"{len(events)} message(s)")
+        payload = _full_payload(event) if args.full else preview(event, args.width)
+        print(f"[{i}] {printable(event.publish_time) or '-'}{id_}{key}{attrs}\n{indent(payload, '    ')}")
+    shown = f"{len(indexes)} of " if len(indexes) != len(events) else ""
+    print(f"{shown}{len(events)} message(s)")
     return 0
+
+
+def _full_payload(event: Event) -> str:
+    encoding, value = event_payload(event)
+    if encoding in ("text", "base64"):
+        return "\n".join(printable(line) for line in value.split("\n"))
+    lines = json.dumps(value, ensure_ascii=False, indent=2).split("\n")
+    return "\n".join(printable(line) for line in lines)
 
 
 def _cmd_replay(args: argparse.Namespace) -> int:
@@ -272,7 +304,7 @@ def _refuse_push_options(args: argparse.Namespace) -> None:
 
 
 def _line(i: int, plan: list[Event], result: str) -> str:
-    return f"[{i + 1}/{len(plan)}] {plan[i].message_id or '-'}: {result}"
+    return f"[{i + 1}/{len(plan)}] {printable(plan[i].message_id) or '-'}: {result}"
 
 
 def _print_plan(plan: list[Event], *, to_topic: bool) -> int:
@@ -298,6 +330,9 @@ def _replay_to_topic(args: argparse.Namespace, plan: list[Event]) -> int:
     topic = _path(args, "topics", args.topic)
     connect(args.emulator)
     _use_region(args, topic)
+    emulator = os.environ.get("PUBSUB_EMULATOR_HOST")
+    where = f"the emulator at {emulator}" if emulator else "Google Cloud"
+    print(f"Publishing {len(plan)} message(s) to {topic} on {where}.")
     try:
         TopicPublisher(topic).send_all(plan, delay=args.delay, report=report)
     finally:
@@ -494,6 +529,8 @@ def build_parser() -> argparse.ArgumentParser:
     show = commands.add_parser("show", help="list the messages in a recording")
     show.add_argument("file", type=Path)
     show.add_argument("--width", type=positive_int, default=100, help="payload preview width")
+    show.add_argument("--full", action="store_true", help="print whole payloads, JSON indented")
+    show.add_argument("--select", metavar="0,2-4,7-", help="show only these messages")
     show.set_defaults(func=_cmd_show)
 
     replay = commands.add_parser("replay", help="send a recording to a topic or a push endpoint")

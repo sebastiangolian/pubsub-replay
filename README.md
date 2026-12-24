@@ -32,9 +32,9 @@ The repository has a small [example recording](examples/course-events.jsonl):
 
 ```console
 $ pubsub-replay show examples/course-events.jsonl
-[0] 2026-11-28T09:00:00Z key=course-42 attrs={'event': 'course.created'}
+[0] 2026-11-28T09:00:00Z id=1001 key=course-42 attrs={'event': 'course.created'}
     {"course_id": "course-42", "title": "Algebra 1", "owner": "***REDACTED***"}
-[1] 2026-11-28T09:00:05Z key=course-42 attrs={'event': 'course.published'}
+[1] 2026-11-28T09:00:05Z id=1002 key=course-42 attrs={'event': 'course.published'}
     {"course_id": "course-42", "version": 2}
 2 message(s)
 
@@ -65,7 +65,8 @@ without any, or with Ctrl+C, and then deletes the subscription.
 - `--filter` takes the [filter syntax](https://cloud.google.com/pubsub/docs/subscription-message-filter) of Pub/Sub
   subscriptions, which looks at attributes only.
 - The subscription is named `pubsub-replay-tap-<topic>-<id>`. If the process dies before it can delete it, run
-  `pubsub-replay cleanup --project my-proj`; Pub/Sub also removes it after a day without activity.
+  `pubsub-replay cleanup --project my-proj`; Pub/Sub also removes it after a day without activity. `cleanup` lists
+  every tap of the project with its start, including those that other people are running, and asks before deleting.
 
 `record` pulls from a subscription that already exists:
 
@@ -73,8 +74,15 @@ without any, or with Ctrl+C, and then deletes the subscription.
 pubsub-replay record debug-sub --project my-proj -o events.jsonl --max 50
 ```
 
-Messages are not acked unless you pass `--ack`, so they stay there, but the subscription's own consumer does not get
-them until their ack deadline passes.
+Messages are not acked unless you pass `--ack`, so they stay there. The subscription's own consumer does not get them
+while `record` runs; it hands them back when it ends.
+
+Then look at what you have, and edit the file in any editor:
+
+```bash
+pubsub-replay show events.jsonl
+pubsub-replay show events.jsonl --select 3 --full
+```
 
 ## Replay
 

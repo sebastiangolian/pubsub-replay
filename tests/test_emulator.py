@@ -8,7 +8,9 @@ import os
 import signal
 import subprocess
 import sys
+import time
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 
@@ -95,7 +97,6 @@ def test_topics_lists_topics_with_their_subscriptions(pubsub, capsys):
 
 def test_tap_records_new_messages_and_removes_its_subscription(tmp_path, pubsub):
     import threading
-    import time
 
     from pubsub_replay.cli import main
     from pubsub_replay.pubsub import TAP_PREFIX
@@ -164,7 +165,9 @@ def test_replay_to_a_topic_leaves_out_reserved_attributes(tmp_path, pubsub, caps
 
     assert main(["replay", str(recording), "--topic", topic]) == 0
 
-    assert "left out reserved attributes: googclient_schemaname" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"Publishing 1 message(s) to {topic} on the emulator at" in out
+    assert "left out reserved attributes: googclient_schemaname" in out
     response = subscriber.pull(request={"subscription": subscription, "max_messages": 1}, timeout=10)
     assert [dict(m.message.attributes) for m in response.received_messages] == [{"event": "x"}]
 
@@ -285,3 +288,36 @@ def test_tap_since_brings_back_older_messages_of_a_topic_that_retains_them(tmp_p
     assert main(["tap", plain_topic, "--since", "5m"]) == 1
     assert "does not retain messages" in capsys.readouterr().err
     publisher.delete_topic(request={"topic": topic})
+
+
+def test_record_gives_the_messages_back_right_away(tmp_path, pubsub):
+    from pubsub_replay.cli import main
+
+    publisher, subscriber, topic_with_subscription = pubsub
+    topic, subscription = topic_with_subscription()
+    for i in range(3):
+        publisher.publish(topic, str(i).encode()).result()
+
+    assert main(["record", subscription, "-o", str(tmp_path / "events.jsonl"), "--max", "3"]) == 0
+
+    # Without the release they would come back after the ack deadline, 10 seconds here.
+    received = []
+    deadline = time.monotonic() + 5
+    while len(received) < 3 and time.monotonic() < deadline:
+        response = subscriber.pull(request={"subscription": subscription, "max_messages": 3}, timeout=5)
+        received += [m.message.data for m in response.received_messages]
+    assert sorted(received) == [b"0", b"1", b"2"]
+
+
+def test_a_running_tap_is_listed_with_its_start(tmp_path, pubsub):
+    from pubsub_replay.pubsub import list_tap_subscriptions
+
+    _, _, topic_with_subscription = pubsub
+    topic, _ = topic_with_subscription()
+    process = tap_process(topic, tmp_path / "tap.jsonl")
+
+    [tap] = [tap for tap in list_tap_subscriptions(PROJECT) if topic.rsplit("/", 1)[-1] in tap.name]
+    process.send_signal(signal.SIGINT)
+    process.communicate(timeout=20)
+
+    assert abs((datetime.now(UTC) - tap.started).total_seconds()) < 30
