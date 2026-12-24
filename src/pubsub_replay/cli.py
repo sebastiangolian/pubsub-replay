@@ -6,6 +6,7 @@ import argparse
 import os
 import re
 import sys
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -318,3 +319,15 @@ def main(argv: list[str] | None = None) -> int:
     except _expected_errors() as e:
         print(f"error: {e or type(e).__name__}", file=sys.stderr)
         return 1
+
+
+def run() -> None:
+    """The program. After a second Ctrl+C it does not wait for deliveries under way, as Python would."""
+    code = main()
+    if code == 130:
+        with suppress(BrokenPipeError):
+            sys.stdout.flush()
+        os._exit(
+            code
+        )  # one Ctrl+C has already waited for the answers to what was sent, a second one must not
+    raise SystemExit(code)

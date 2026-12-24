@@ -31,6 +31,7 @@
 
 ### Fixed
 
+- A second Ctrl+C during `replay --push --concurrency` did not quit until the consumer had answered.
 - After Ctrl+C, `replay --push --concurrency` wrote messages to the dead letters that the consumer had acked meanwhile.
 - A payload with a `google.protobuf.Any` was not decoded, unless its type happened to be loaded already.
 - `--redact` on a topic with the JSON encoding of a schema gave messages that the topic did not accept back.

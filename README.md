@@ -129,7 +129,8 @@ are HTTP headers, as with payload unwrapping.
   behind it until it is acked or given up.
 - **What is left.** The replay ends with a summary, and the exit code is 1 when a message was never acked.
   `--dead-letter FILE` records those messages, so you can fix the consumer and replay just them. After Ctrl+C it also
-  gets the messages that were still waiting.
+  gets the messages that were still waiting. Answers to what was already sent still count; press Ctrl+C again to quit
+  without them.
 - **Authentication.** Pass any header yourself, for example for a Cloud Run service that requires a token:
   `--header "Authorization: Bearer $(gcloud auth print-identity-token)"`.
 
