@@ -35,7 +35,7 @@ pubsub-replay cleanup --project my-proj
 
 #    Or record from an existing subscription. Messages are not acked by default, so they stay there,
 #    but they are held back from that subscription's consumer until their ack deadline passes.
-pubsub-replay record projects/my-proj/subscriptions/debug-sub -o events.jsonl --max 50 --redact email
+pubsub-replay record debug-sub --project my-proj -o events.jsonl --max 50 --redact email
 
 # 3. Inspect, then edit events.jsonl in any editor.
 pubsub-replay show events.jsonl
@@ -52,14 +52,15 @@ pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --dup
 | `topics` | `--project ID`, `--match TEXT`, `--emulator HOST:PORT` |
 | `tap [TOPIC]` | `--project ID`, `--match TEXT` (narrows the pick list), `-o FILE` (default `<topic>-<timestamp>.jsonl`), `--append` \| `--overwrite`, `--max N` (default 100), `--idle-timeout SEC` (default: until Ctrl+C), `--redact KEY`, `--raw`, `--region R`, `--emulator HOST:PORT` |
 | `cleanup` | `--project ID`, `--yes` (do not ask), `--emulator HOST:PORT` |
-| `record SUBSCRIPTION -o FILE` | `--append` \| `--overwrite`, `--max N` (default 100), `--ack`, `--idle-timeout SEC` (stop after N seconds without messages), `--redact KEY` (repeatable), `--raw`, `--region R`, `--emulator HOST:PORT` |
+| `record SUBSCRIPTION -o FILE` | `--project ID`, `--append` \| `--overwrite`, `--max N` (default 100), `--ack`, `--idle-timeout SEC` (stop after N seconds without messages), `--redact KEY` (repeatable), `--raw`, `--region R`, `--emulator HOST:PORT` |
 | `show FILE` | `--width N` |
-| `replay FILE --topic T \| --push URL` | `--select 0,2-4,7-`, `--duplicate N`, `--shuffle`, `--seed N`, `--delay SEC`, `--dry-run`, `--subscription NAME` (sent in push envelopes), `--region R`, `--emulator HOST:PORT` |
+| `replay FILE --topic T \| --push URL` | `--project ID`, `--select 0,2-4,7-`, `--duplicate N`, `--shuffle`, `--seed N`, `--delay SEC`, `--dry-run`, `--subscription NAME` (sent in push envelopes), `--region R`, `--emulator HOST:PORT` |
 
 The `--emulator` option sets `PUBSUB_EMULATOR_HOST`, so you can also export that variable instead. When it is set,
 every command talks to the emulator, so unset it before working with a real project.
 
-`--project` defaults to `$GOOGLE_CLOUD_PROJECT`. Against real Pub/Sub, the commands use Application Default
+Topics and subscriptions can be given by name or as a full path (`projects/<project>/topics/<name>`). For a name,
+`--project` says where it is and defaults to `$GOOGLE_CLOUD_PROJECT`. Against real Pub/Sub, the commands use Application Default
 Credentials (`gcloud auth application-default login`). `topics` needs `pubsub.topics.list` and
 `pubsub.subscriptions.list` permissions, `tap` needs `roles/pubsub.editor` on the project to create and delete its
 subscription, and `record` needs `roles/pubsub.subscriber`. A tap subscription is named `pubsub-replay-tap-<topic>-<id>`

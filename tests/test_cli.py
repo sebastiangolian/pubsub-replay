@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from pubsub_replay import pubsub
-from pubsub_replay.cli import _cmd_cleanup, _use_region, main
+from pubsub_replay.cli import _cmd_cleanup, _path, _use_region, main
 from pubsub_replay.recording import Event, read_recording
 
 
@@ -190,6 +190,7 @@ def test_region_is_not_detected_against_the_emulator(detected_regions, monkeypat
 def tap_leftovers(monkeypatch):
     deleted = []
     names = ["projects/p/subscriptions/pubsub-replay-tap-orders-1a2b3c"]
+    monkeypatch.setattr(pubsub, "connect", lambda emulator: None)
     monkeypatch.setattr(pubsub, "list_tap_subscriptions", lambda project: list(names))
     monkeypatch.setattr(pubsub, "delete_subscriptions", deleted.extend)
     return names, deleted
@@ -232,6 +233,7 @@ def pulled(monkeypatch):
             yield event
 
     monkeypatch.setenv("PUBSUB_EMULATOR_HOST", "localhost:1")
+    monkeypatch.setattr(pubsub, "connect", lambda emulator: None)
     monkeypatch.setattr(pubsub, "subscription_topic", lambda subscription: None)
     monkeypatch.setattr(pubsub, "pull_events", pull)
     return events
@@ -295,3 +297,35 @@ def test_show_into_a_closed_pipe_ends_quietly(tmp_path):
         process.stdout.readline()
         process.stdout.close()
         assert process.stderr.read() == b""
+
+
+@pytest.mark.parametrize(
+    ("name", "path"),
+    [
+        ("orders", "projects/p/topics/orders"),
+        ("projects/other/topics/orders", "projects/other/topics/orders"),
+    ],
+)
+def test_topics_can_be_named_or_given_by_path(name, path):
+    assert _path(argparse.Namespace(project="p"), "topics", name) == path
+
+
+def test_a_path_of_the_wrong_kind_is_refused():
+    with pytest.raises(ValueError, match="projects/<project>/topics/<name>"):
+        _path(argparse.Namespace(project="p"), "topics", "projects/p/subscriptions/s")
+
+
+def test_a_replay_that_stops_half_way_says_how_far_it_got(tmp_path, monkeypatch, capsys):
+    def send_all(self, plan, *, delay, report):
+        report(0, plan[0], "published as 1")
+        raise ConnectionError("gone")
+
+    monkeypatch.setattr(pubsub, "connect", lambda emulator: None)
+    monkeypatch.setattr(pubsub, "required_region", lambda topic: None)
+    monkeypatch.setattr(pubsub.TopicPublisher, "__init__", lambda self, topic: None)
+    monkeypatch.setattr(pubsub.TopicPublisher, "send_all", send_all)
+    file = write(tmp_path / "events.jsonl", {"data": "a"}, {"data": "b"})
+
+    assert main(["replay", file, "--topic", "projects/p/topics/t"]) == 1
+
+    assert capsys.readouterr().err == "Stopped after 1 of 2 message(s).\nerror: gone\n"
