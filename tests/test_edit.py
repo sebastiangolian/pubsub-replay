@@ -145,3 +145,9 @@ def test_two_conditions_on_one_place_have_to_match_both():
     events = [Event(b'{"a": 1}'), Event(b'{"a": 2}')]
 
     assert matching_indexes(events, where=[("data.a", "1"), ("data.a", "2")]) == []
+
+
+def test_where_tells_true_from_1_at_any_depth():
+    events = [Event(b'{"a": [true, {"b": 1.0}]}'), Event(b'{"a": [1, {"b": 1}]}')]
+
+    assert matching_indexes(events, where=[parse_condition('data.a=[1, {"b": 1}]')]) == [1]

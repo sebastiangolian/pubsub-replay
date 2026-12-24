@@ -102,10 +102,13 @@ pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --sel
     --set data.course_id=c-1 --set message_id=
 ```
 
-`--select` picks messages by the numbers that `show` prints, `--where PATH=VALUE` by a value in them, with the paths of
-`--set`. Several `--where` have to match all. `--dry-run` prints what would be sent. `--delay SEC` waits between messages, and `--seed N` repeats the same shuffle.
-`--set` changes a value in every message: `data.<path>` (list items by number), `attributes.<name>`, `ordering_key`,
-`message_id` or `publish_time`. In `data` the value is read as JSON if possible (`7` is a number, `"7"` a string).
+- `--select` picks messages by the numbers that `show` prints, `--where PATH=VALUE` by a value in them. Several
+  `--where` have to match all.
+- `--set PATH=VALUE` changes a value in every message. In `data` it is read as JSON if possible: `7` is a number, `"7"`
+  a string.
+- A path is `data.<path>` (list items by number), `attributes.<name>`, `ordering_key`, `message_id` or `publish_time`.
+- `--dry-run` prints what would be sent, `--delay SEC` waits between messages, and `--seed N` repeats the same shuffle.
+
 See `pubsub-replay replay --help` for all options.
 
 ### Push delivery
@@ -146,8 +149,9 @@ def test_duplicates_enroll_once(replay_events):
     assert enrollments.count() == 1
 ```
 
-The options are those of the command: `select`, `where={"attributes.event": "enrolled"}`, `set={"data.course_id": "c-1"}`, `duplicate`, `shuffle`, `seed`,
-`concurrency`, `attempts`, `headers`, `wrapped=False` and so on. Each delivery has the `event`, `acked`, the HTTP
+The options are those of the command: `select`, `where={"attributes.event": "enrolled"}`,
+`set={"data.course_id": "c-1"}`, `duplicate`, `shuffle`, `seed`, `concurrency`, `attempts`, `headers`, `wrapped=False`
+and so on. Each delivery has the `event`, `acked`, the HTTP
 `status` and the number of the last `attempt`. Outside pytest, use `from pubsub_replay import replay_events`; it
 also takes a list of `Event` objects instead of a file.
 
@@ -170,12 +174,27 @@ Each line holds one message, see [examples/course-events.jsonl](examples/course-
 - Blank lines and lines that start with `//` are skipped, which lets you turn off a message without deleting it.
 - `record` and `tap` do not touch a file that already holds messages unless you pass `--append` or `--overwrite`,
   and even then only once the first message arrives.
-- `--redact KEY` masks that key in attributes and anywhere in JSON payloads and those with a schema, before
-  anything is written to disk. It also looks into strings that hold JSON, and `user_email` stands for `userEmail`
-  and `User-Email` as well. A value in a schema that is not a string is left out or blanked instead, and a payload
-  that has no valid masked form is replaced as a whole. It cannot look inside other payloads and warns when it meets
-  one. Several keys can be given as `email,phone`, and a key that no message had is reported, as it may be a typo. In
-  this repository, recordings are git-ignored (`*.jsonl`) because they can contain real data; do the same in yours.
+
+## Masking personal data
+
+`tap` and `record` take `--redact KEY[,KEY...]` and mask the values of these keys before anything is written to disk:
+
+```bash
+pubsub-replay tap logins --project my-proj -o logins.jsonl --redact email,phone
+```
+
+- It looks at attributes and at every level of a JSON payload, also inside strings that hold JSON. `user_email` stands
+  for `userEmail` and `User-Email` as well.
+- Payloads of [topics with a schema](#topics-with-a-schema) are covered too, and stay valid for their topic: a value
+  that is not a string is left out or blanked, for example with 0. A payload with no valid masked form is replaced as
+  a whole.
+- A string that is not quite JSON but has such a key in it, for example a line of a log, is masked as a whole.
+- Only values are masked, and only by the name of their key. An address in the middle of a sentence stays, and so do the
+  ordering key, names of keys, and values encoded in another way, such as base64 in a string.
+- A warning tells you about a key that no message had, which may be a typo, and about payloads that it cannot read, such
+  as binary ones without a schema. Look at the recording before you share it.
+
+In this repository, recordings are git-ignored (`*.jsonl`) because they can contain real data; do the same in yours.
 
 ## Topics with a schema
 
@@ -189,8 +208,8 @@ recording too, so replaying needs no access to it:
 {"message_id": "7", "attributes": {"event": "on-login"}, "encoding": "protobuf", "schema": "projects/my-proj/schemas/login@8b53e4a6", "data": {"user_id": "u1"}}
 ```
 
-If the topic uses the JSON encoding of its schema, payloads are recorded as plain JSON. `--redact` then reads the schema
-to mask values with ones that the topic accepts back: a number, for example, is left out or becomes 0.
+If the topic uses the JSON encoding of its schema, payloads are recorded as plain JSON. `--redact` then
+needs the schema only to keep them valid; without access to it, it masks them all the same and says so.
 
 If a payload would lose something on the way to JSON and back, or the schema cannot be used, the message is stored
 as `base64` with a warning.

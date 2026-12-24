@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable
 from typing import Any
 
@@ -54,15 +55,29 @@ class Keys(frozenset[str]):
 
 
 def _plain(name: str) -> str:
+    if name.startswith("[") and name.endswith("]"):  # a protobuf extension, [package.name]
+        name = name[1:-1].rpartition(".")[2]
     return name.replace("_", "").replace("-", "").casefold()
 
 
 def redact_text(text: str, keys: Keys) -> str:
-    """Mask ``keys`` in a string that is itself JSON, however many times encoded; return others as is."""
-    if not text.lstrip().startswith(("{", "[", '"')):
+    """Mask ``keys`` in a string that is itself JSON, however many times encoded; return others as is.
+
+    One that is not quite JSON, such as a line of a log, is masked as a whole if one of ``keys`` is in it.
+    """
+    if '"' not in text:
         return text
-    masked = _redact_json(text, keys)
-    return text if masked is None else masked
+    if text[_GAP.match(text).end() :].startswith(("{", "[", '"')):  # type: ignore[union-attr]
+        masked = _redact_json(text, keys)
+        if masked is not None:
+            return masked
+    return REDACTED if any(match[1] in keys for match in _KEY.finditer(text)) else text
+
+
+# What may stand around JSON values: white space, a byte order mark, NUL.
+_GAP = re.compile("[\\s\ufeff\0]*")
+# A key as it looks in JSON, possibly encoded several times.
+_KEY = re.compile(r'"([^"\\]+)\\*"\s*:')
 
 
 class _Literal(str):
@@ -112,17 +127,25 @@ def _redact_json(text: str, keys: Keys) -> str | None:
             return "[" + ",".join(dump(item) for item in value) + "]"
         return value if isinstance(value, _Literal) else json.dumps(value)
 
+    readable = False
+    parts = []
+    position = 0
     try:
-        value = json.loads(
-            text,
-            object_pairs_hook=_Members,
-            parse_float=_Literal,
-            parse_int=_Literal,
-            parse_constant=_Literal,
-        )
-        masked = dump(mask(value))
-        if not found and not isinstance(value, list):  # objects are lists of members here
-            return None
+        while True:  # usually once; more often for JSON lines
+            start = _GAP.match(text, position).end()  # type: ignore[union-attr]
+            parts.append(text[position:start])
+            if start == len(text):
+                break
+            value, position = _DECODER.raw_decode(text, start)
+            parts.append(dump(mask(value)))
+            readable = readable or isinstance(value, list)  # objects are lists of members here
     except (ValueError, RecursionError):
         return None
-    return masked if found else text
+    if found:
+        return "".join(parts)
+    return text if readable else None
+
+
+_DECODER = json.JSONDecoder(
+    object_pairs_hook=_Members, parse_float=_Literal, parse_int=_Literal, parse_constant=_Literal
+)

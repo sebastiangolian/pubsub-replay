@@ -34,8 +34,8 @@
 - After Ctrl+C, `replay --push --concurrency` wrote messages to the dead letters that the consumer had acked meanwhile.
 - A payload with a `google.protobuf.Any` was not decoded, unless its type happened to be loaded already.
 - `--redact` on a topic with the JSON encoding of a schema gave messages that the topic did not accept back.
-- `--redact` missed JSON inside a `bytes` field of a schema, some records in an Avro union, and JSON text with an unpaired
-  surrogate.
+- `--redact` missed JSON inside a `bytes` field of a schema, some records in an Avro union, protobuf extensions, and
+  strings that hold several JSON values, a byte order mark, an unpaired surrogate or very deep JSON.
 - A script that waited for the first line of `tap` got it only with the first message.
 - `topics --match` also matched the project id.
 - `record` failed on a subscription whose topic was deleted.

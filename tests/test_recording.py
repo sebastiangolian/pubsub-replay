@@ -411,3 +411,42 @@ def test_odd_lines_are_errors_that_name_the_line(tmp_path, line, error):
 
     with pytest.raises(ValueError, match=f"events.jsonl:1: {error}"):
         read_recording(path)
+
+
+HIDDEN = '{"email": "SECRET"}'
+MASKED = '{"email":"***REDACTED***"}'
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("\ufeff" + HIDDEN, "\ufeff" + MASKED),
+        (f'{HIDDEN}\n{HIDDEN}\n{{"n": 1.10}}\n', f'{MASKED}\n{MASKED}\n{{"n":1.10}}\n'),
+        (HIDDEN + HIDDEN, MASKED + MASKED),
+        ("\u00a0" + HIDDEN + "\0", "\u00a0" + MASKED + "\0"),
+        ("[" * 100_000 + HIDDEN + "]" * 100_000, "***REDACTED***"),
+        ("login failed: " + HIDDEN, "***REDACTED***"),
+        (json.dumps("login failed: " + HIDDEN), json.dumps("***REDACTED***")),
+        ('{"email": "SECRET", "cut o', "***REDACTED***"),
+        ('he said "email": SECRET', "***REDACTED***"),
+        ("the email is a secret", "the email is a secret"),
+        ('{"n": 1.10}\n[2]', '{"n": 1.10}\n[2]'),
+        ('{"n": 1, "cut o', '{"n": 1, "cut o'),
+    ],
+)
+def test_redact_text_that_is_not_just_one_json_value(text, expected):
+    event = Event(json.dumps({"log": text}).encode(), {"log": text})
+
+    redacted = redact_event(event, {"email"})
+
+    assert redacted.attributes == {"log": expected}
+    assert json.loads(redacted.data) == {"log": expected}
+
+
+def test_redact_reads_a_payload_of_json_lines():
+    unread = []
+
+    redacted = redact_event(Event(f"{HIDDEN}\n{HIDDEN}\n".encode()), {"email"}, unread.append)
+
+    assert redacted.data.decode() == f"{MASKED}\n{MASKED}\n"
+    assert unread == []

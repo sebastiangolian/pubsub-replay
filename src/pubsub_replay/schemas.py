@@ -154,18 +154,23 @@ class ProtobufCodec:
             return _open_base64(value, keys)
         if message.full_name == "google.protobuf.Any" and isinstance(value, dict) and "@type" in value:
             message = self._pool.FindMessageTypeByName(value["@type"].rpartition("/")[2])
+            if message.full_name.startswith("google.protobuf.") and "value" in value:
+                return {**value, "value": self._fit(message, value["value"], keys)}
         if not isinstance(value, dict) or message.full_name.startswith("google.protobuf."):
             return value  # these have their own JSON forms, such as any object for a Struct
         fields = {name: field for field in message.fields for name in (field.name, field.json_name)}
         fitting = {}
         for name, item in value.items():
-            if (field := fields.get(name)) is None:  # e.g. the @type of an Any
+            field = fields.get(name)
+            if name.startswith("["):
+                field = self._pool.FindExtensionByName(name[1:-1])
+            if field is None:  # e.g. the @type of an Any
                 fitting[name] = item
             elif item == REDACTED:
                 if field.type == field.TYPE_STRING:
                     fitting[name] = [REDACTED] if _is_repeated(field) else REDACTED
-                elif _is_required(field) and field.message_type is None:
-                    fitting[name] = "" if field.type == field.TYPE_BYTES else field.default_value
+                elif _is_required(field):
+                    fitting[name] = _blank(field)
                 # else leave the field out: no marker fits a number
             elif field.type == field.TYPE_BYTES:
                 fitting[name] = (
@@ -192,6 +197,15 @@ class ProtobufCodec:
         if field.message_type is None:
             return kept
         return {key: self._fit(field.message_type, item, keys) for key, item in kept.items()}
+
+
+def _blank(field: Any) -> Any:
+    """The JSON of the least that a required field takes."""
+    if field.message_type is not None:
+        return {inner.name: _blank(inner) for inner in field.message_type.fields if _is_required(inner)}
+    if field.type == field.TYPE_STRING:
+        return REDACTED
+    return "" if field.type == field.TYPE_BYTES else field.default_value
 
 
 def _open_base64(text: Any, keys: Keys) -> Any:
@@ -234,6 +248,7 @@ class AvroCodec:
         import fastavro
 
         self._fastavro = fastavro
+        self._definition = definition
         self._named: dict[str, Any] = {}
         try:
             self._schema = fastavro.parse_schema(json.loads(definition), self._named)
@@ -255,7 +270,19 @@ class AvroCodec:
         except Exception as e:  # fastavro lets all kinds of errors through for data of the wrong shape
             raise ValueError(f"the data does not fit the schema: {type(e).__name__}: {e}") from None
 
-    synonyms: list[tuple[str, str]] = []
+    @cached_property
+    def synonyms(self) -> list[tuple[str, str]]:
+        """The fields with aliases."""
+        pairs: list[tuple[str, str]] = []
+
+        def look(part: Any) -> None:
+            for inner in part.values() if isinstance(part, dict) else part if isinstance(part, list) else []:
+                look(inner)
+            if isinstance(part, dict) and isinstance(fields := part.get("fields"), list):
+                pairs.extend((f["name"], alias) for f in fields for alias in f.get("aliases", []))
+
+        look(json.loads(self._definition))
+        return pairs
 
     def fit(self, value: Any, keys: Keys) -> Any:
         return self._fit(self._schema, value, keys)
@@ -353,7 +380,9 @@ class AvroCodec:
         if isinstance(schema, list):
             if "string" not in kinds and "null" in kinds:
                 return None
-            branch = branches[kinds.index("string") if "string" in kinds else 0]
+            # Not a record if there is a choice, as it may hold itself.
+            simple = [i for i, kind in enumerate(kinds) if kind != "record"]
+            branch = branches[kinds.index("string") if "string" in kinds else (simple or [0])[0]]
             return {self._name(branch): self._blank(branch)}
         [branch], [kind] = branches, kinds
         if kind == "string":
