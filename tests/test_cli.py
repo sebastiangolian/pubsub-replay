@@ -1,6 +1,7 @@
 import argparse
 import base64
 import json
+import socket
 import subprocess
 import sys
 
@@ -329,3 +330,79 @@ def test_a_replay_that_stops_half_way_says_how_far_it_got(tmp_path, monkeypatch,
     assert main(["replay", file, "--topic", "projects/p/topics/t"]) == 1
 
     assert capsys.readouterr().err == "Stopped after 1 of 2 message(s).\nerror: gone\n"
+
+
+FAST = ["--min-backoff", "0.01"]
+
+
+def test_replay_to_push_retries_and_sums_up(tmp_path, push_endpoint, capsys):
+    push_endpoint.statuses = [500, 204, 204]
+    file = write(
+        tmp_path / "events.jsonl", {"message_id": "1", "data": "a"}, {"message_id": "2", "data": "b"}
+    )
+
+    assert main(["replay", file, "--push", push_endpoint.url, "--attempts", "3", *FAST]) == 0
+
+    out = capsys.readouterr().out
+    assert "[1/2] 1: HTTP 500 (nack), attempt 1 of 3, next in 0.01 s" in out
+    assert "[1/2] 1: HTTP 204 (ack), attempt 2 of 3" in out
+    assert "2 message(s): 2 acked, 0 not acked; 3 delivery attempt(s)" in out
+    assert [r["deliveryAttempt"] for r in push_endpoint.requests] == [1, 1, 2]
+
+
+def test_replay_to_push_fails_and_keeps_what_was_not_acked(tmp_path, push_endpoint, capsys):
+    push_endpoint.status = 500
+    file = write(tmp_path / "events.jsonl", {"message_id": "1", "data": {"n": 1}, "attributes": {"a": "b"}})
+    dead = tmp_path / "dead.jsonl"
+    command = ["replay", file, "--push", push_endpoint.url, "--duplicate", "2", "--dead-letter", str(dead)]
+
+    assert main(command) == 1
+
+    assert "2 message(s): 0 acked, 2 not acked" in capsys.readouterr().out
+    assert read_recording(dead) == read_recording(tmp_path / "events.jsonl")
+
+    assert main(command) == 1
+    assert "already exists" in capsys.readouterr().err
+    assert len(push_endpoint.requests) == 2
+
+
+def test_duplicates_of_a_hand_written_message_share_its_id(tmp_path, push_endpoint):
+    file = write(tmp_path / "events.jsonl", {"data": "a"}, {"data": "b"})
+
+    assert main(["replay", file, "--push", push_endpoint.url, "--duplicate", "2"]) == 0
+
+    ids = [r["message"]["messageId"] for r in push_endpoint.requests]
+    assert ids[0] == ids[1] != ids[2] == ids[3]
+
+
+def test_push_options_do_not_go_with_a_topic(tmp_path, capsys):
+    file = write(tmp_path / "events.jsonl", {"data": "a"})
+
+    assert (
+        main(["replay", file, "--topic", "projects/p/topics/t", "--attempts", "3", "--concurrency", "2"]) == 1
+    )
+
+    assert "--attempts, --concurrency works only with --push" in capsys.readouterr().err
+
+
+def test_replay_to_push_stops_at_once_when_nothing_listens(tmp_path, capsys):
+    file = write(tmp_path / "events.jsonl", {"data": "a"})
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+
+    assert main(["replay", file, "--push", f"http://127.0.0.1:{port}/push"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "cannot connect" in captured.err
+
+
+def test_dead_letters_keep_the_order_of_the_recording(tmp_path, push_endpoint):
+    push_endpoint.status = 500
+    records = [{"message_id": str(i), "ordering_key": "k" if i < 3 else "", "data": str(i)} for i in range(6)]
+    file = write(tmp_path / "events.jsonl", *records)
+    dead = tmp_path / "dead.jsonl"
+
+    main(["replay", file, "--push", push_endpoint.url, "--concurrency", "4", "--dead-letter", str(dead)])
+
+    assert [e.message_id for e in read_recording(dead)] == ["0", "1", "2", "3", "4", "5"]

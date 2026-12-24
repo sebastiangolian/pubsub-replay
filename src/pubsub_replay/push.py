@@ -4,23 +4,40 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+import socket
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
+from http.client import HTTPException
 
+from . import __version__
 from .recording import Event
+from .replay import Answer
 
 DEFAULT_SUBSCRIPTION = "projects/local/subscriptions/pubsub-replay"
 
+# Pub/Sub does not take every 2xx for an ack.
+ACK_STATUSES = {200, 201, 202, 204}
 
-def push_envelope(event: Event, subscription: str = DEFAULT_SUBSCRIPTION) -> dict:
-    """Build the JSON body Pub/Sub POSTs to a push endpoint (unwrapped payloads are not supported).
+
+def with_message_id(event: Event) -> Event:
+    """Give a message written by hand an id. Do it before duplicating, so that the copies share the id."""
+    return event if event.message_id else replace(event, message_id=str(uuid.uuid4().int)[:16])
+
+
+def push_envelope(
+    event: Event, subscription: str = DEFAULT_SUBSCRIPTION, delivery_attempt: int | None = None
+) -> dict:
+    """Build the JSON body Pub/Sub POSTs to a push endpoint.
 
     Real push requests carry ``messageId``/``publishTime`` in both camelCase and snake_case, so both are set.
-    A fresh message id is used when the event has none, e.g. for a message written by hand.
+    ``deliveryAttempt`` is there only for subscriptions that limit the attempts (a dead letter policy).
     """
-    message_id = event.message_id or str(uuid.uuid4().int)[:16]
+    message_id = with_message_id(event).message_id
     publish_time = event.publish_time or datetime.now(UTC).isoformat().replace("+00:00", "Z")
     message = {
         "data": base64.b64encode(event.data).decode("ascii"),
@@ -32,29 +49,103 @@ def push_envelope(event: Event, subscription: str = DEFAULT_SUBSCRIPTION) -> dic
     }
     if event.ordering_key:
         message["orderingKey"] = event.ordering_key
-    return {"message": message, "subscription": subscription}
+    envelope = {"message": message, "subscription": subscription}
+    if delivery_attempt is not None:
+        envelope["deliveryAttempt"] = delivery_attempt
+    return envelope
+
+
+def unwrapped_headers(event: Event, subscription: str = DEFAULT_SUBSCRIPTION) -> dict[str, str]:
+    """The headers of an unwrapped push with metadata: the body is the payload, the rest goes here.
+
+    An attribute that HTTP cannot carry as a header is left out.
+    """
+    message = push_envelope(event)["message"]
+    headers = {k: v for k, v in event.attributes.items() if _HEADER_NAME.fullmatch(k) and _is_header_value(v)}
+    headers["x-goog-pubsub-subscription-name"] = subscription
+    headers["x-goog-pubsub-message-id"] = message["messageId"]
+    headers["x-goog-pubsub-publish-time"] = message["publishTime"]
+    if event.ordering_key:
+        headers["x-goog-ordering-key"] = event.ordering_key
+    return headers
+
+
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+
+def _is_header_value(text: str) -> bool:
+    return all(" " <= c <= "\xff" and c != "\x7f" for c in text)
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib would turn a redirected POST into a GET without the message."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def parse_header(text: str) -> tuple[str, str]:
+    """Read ``Name: value``, as in curl."""
+    name, colon, value = text.partition(":")
+    if not colon or not _HEADER_NAME.fullmatch(name) or not _is_header_value(value):
+        raise ValueError(f"expected a header like 'Name: value', got {text!r}")
+    return name, value.strip()
 
 
 class PushSender:
-    """POSTs push envelopes to an HTTP endpoint and reports the status code.
+    """POSTs messages to an HTTP endpoint. No answer within ``ack_deadline`` seconds is a nack.
 
-    Like Pub/Sub, any 2xx counts as an ack; everything else as a nack.
+    With ``wrapped=False`` the body is the bare payload, as for a subscription with payload unwrapping.
     """
 
-    def __init__(self, url: str, subscription: str = DEFAULT_SUBSCRIPTION, timeout: float = 30.0):
+    def __init__(
+        self,
+        url: str,
+        subscription: str = DEFAULT_SUBSCRIPTION,
+        ack_deadline: float = 10.0,
+        headers: dict[str, str] | None = None,
+        number_attempts: bool = False,
+        wrapped: bool = True,
+    ):
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"the push endpoint must be an http:// or https:// URL, got {url!r}")
+        if ack_deadline <= 0:
+            raise ValueError("the ack deadline must be longer than 0 seconds")
         self.url = url
         self.subscription = subscription
-        self.timeout = timeout
+        self.ack_deadline = ack_deadline
+        self.headers = headers or {}
+        self.number_attempts = number_attempts
+        self.wrapped = wrapped
+        self._address = (parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
+        self._opener = urllib.request.build_opener(_NoRedirects)
 
-    def send(self, event: Event) -> str:
-        body = json.dumps(push_envelope(event, self.subscription)).encode("utf-8")
-        request = urllib.request.Request(
-            self.url, data=body, method="POST", headers={"Content-Type": "application/json"}
-        )
+    def check(self) -> None:
+        """Fail early when nothing listens at the endpoint, instead of a nack for every message."""
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            socket.create_connection(self._address, timeout=5).close()
+        except OSError as e:
+            raise ConnectionError(f"cannot connect to {self.url}: {e}") from e
+
+    def send(self, event: Event, attempt: int = 1) -> Answer:
+        headers = {"Content-Type": "application/json", "User-Agent": f"pubsub-replay/{__version__}"}
+        if self.wrapped:
+            envelope = push_envelope(event, self.subscription, attempt if self.number_attempts else None)
+            body = json.dumps(envelope).encode("utf-8")
+        else:
+            body = event.data
+            headers |= unwrapped_headers(event, self.subscription)
+        request = urllib.request.Request(self.url, data=body, method="POST", headers=headers | self.headers)
+        try:
+            with self._opener.open(request, timeout=self.ack_deadline) as response:
                 status = response.status
         except urllib.error.HTTPError as e:
             status = e.code
-        outcome = "ack" if 200 <= status < 300 else "nack"
-        return f"HTTP {status} ({outcome})"
+            e.close()
+        except (OSError, HTTPException) as e:
+            reason = getattr(e, "reason", None) or e
+            if isinstance(reason, TimeoutError):
+                return Answer(False, f"no answer within {self.ack_deadline:g} s")
+            return Answer(False, f"connection failed: {reason or type(reason).__name__}")
+        return Answer(status in ACK_STATUSES, f"HTTP {status}")

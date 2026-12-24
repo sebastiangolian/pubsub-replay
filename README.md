@@ -45,6 +45,10 @@ pubsub-replay replay events.jsonl --topic projects/local/topics/courses --emulat
 
 # ... or POST straight to a push endpoint, three times each, in random order.
 pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --duplicate 3 --shuffle --seed 1
+
+# 5. Test how the consumer copes: copies that arrive at the same time, retries, and what is left over.
+pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --duplicate 5 --concurrency 5
+pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --attempts 5 --dead-letter failed.jsonl
 ```
 
 | Command | Options |
@@ -54,7 +58,8 @@ pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --dup
 | `cleanup` | `--project ID`, `--yes` (do not ask), `--emulator HOST:PORT` |
 | `record SUBSCRIPTION -o FILE` | `--project ID`, `--append` \| `--overwrite`, `--max N` (default 100), `--ack`, `--idle-timeout SEC` (stop after N seconds without messages), `--redact KEY` (repeatable), `--raw`, `--region R`, `--emulator HOST:PORT` |
 | `show FILE` | `--width N` |
-| `replay FILE --topic T \| --push URL` | `--project ID`, `--select 0,2-4,7-`, `--duplicate N`, `--shuffle`, `--seed N`, `--delay SEC`, `--dry-run`, `--subscription NAME` (sent in push envelopes), `--region R`, `--emulator HOST:PORT` |
+| `replay FILE --topic T \| --push URL` | `--project ID`, `--select 0,2-4,7-`, `--duplicate N`, `--shuffle`, `--seed N`, `--delay SEC`, `--dry-run`, `--region R`, `--emulator HOST:PORT` |
+| `replay FILE --push URL` also takes | `--attempts N`, `--min-backoff SEC`, `--max-backoff SEC`, `--ack-deadline SEC`, `--concurrency N`, `--header 'NAME: VALUE'` (repeatable), `--no-wrapper`, `--dead-letter FILE`, `--subscription NAME` |
 
 The `--emulator` option sets `PUBSUB_EMULATOR_HOST`, so you can also export that variable instead. When it is set,
 every command talks to the emulator, so unset it before working with a real project.
@@ -107,9 +112,23 @@ Each line holds one message, see [examples/course-events.jsonl](examples/course-
 ## Push delivery
 
 `--push` sends the same JSON envelope that a Pub/Sub push subscription POSTs: `message.data` (base64),
-`attributes`, `messageId`/`message_id`, `publishTime`/`publish_time`, `orderingKey`, and `subscription`. As in
-Pub/Sub, a 2xx response counts as an ack and anything else as a nack. Unwrapped (`--no-wrapper`) push payloads and
-authentication (OIDC tokens) are not supported yet.
+`attributes`, `messageId`/`message_id`, `publishTime`/`publish_time`, `orderingKey`, and `subscription`. With
+`--no-wrapper` the body is the bare payload, and the attributes and metadata (`x-goog-pubsub-message-id` and so on)
+are HTTP headers, as with payload unwrapping.
+
+- **Ack and nack.** Status 200, 201, 202 or 204 is an ack. Any other status, a redirect, a broken connection, or no
+  answer within `--ack-deadline` seconds (10 by default) is a nack.
+- **Retries.** `--attempts N` delivers a nacked message again, up to N times in all. The wait starts at
+  `--min-backoff` (1 s) and doubles up to `--max-backoff` (60 s). Pub/Sub's own defaults are 10 and 600 s. The
+  envelope then carries `deliveryAttempt`, as for a subscription with a dead letter topic.
+- **Concurrency.** `--concurrency N` keeps up to N deliveries in flight. Together with `--duplicate` it shows whether
+  the consumer handles copies of a message that arrive at the same time.
+- **Ordering keys.** Messages with the same key are delivered one at a time, so a failing one holds back those
+  behind it until it is acked or given up.
+- **What is left.** The replay ends with a summary, and the exit code is 1 when a message was never acked.
+  `--dead-letter FILE` records those messages, so you can fix the consumer and replay just them.
+- **Authentication.** Pass any header yourself, for example for a Cloud Run service that requires a token:
+  `--header "Authorization: Bearer $(gcloud auth print-identity-token)"`.
 
 ## Development
 
@@ -124,5 +143,3 @@ make emulator-up      # keep an emulator running on localhost:8085; stop it with
 
 - `--transform` with a small expression to change payloads on the fly, instead of editing the file.
 - A pytest helper: `replay_events("events.jsonl", push=client)` for consumers' integration tests.
-- Push authentication (OIDC) and unwrapped push payloads.
-- Simulating nacks and ack-deadline redelivery for subscriptions in the emulator.

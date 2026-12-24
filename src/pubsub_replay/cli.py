@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import __version__
-from .push import DEFAULT_SUBSCRIPTION, PushSender
+from .push import DEFAULT_SUBSCRIPTION, PushSender, parse_header, with_message_id
 from .recording import (
     Event,
     can_redact,
@@ -23,7 +23,7 @@ from .recording import (
     redact_event,
     write_recording,
 )
-from .replay import build_plan, run_plan
+from .replay import Delivery, RetryPolicy, build_plan, deliver
 
 if TYPE_CHECKING:
     from .pubsub import TopicInfo
@@ -215,44 +215,107 @@ def _cmd_show(args: argparse.Namespace) -> int:
 
 
 def _cmd_replay(args: argparse.Namespace) -> int:
+    if args.topic:
+        _refuse_push_options(args)
     events = list(iter_selected(read_recording(args.file), args.select))
+    if args.push:
+        events = [with_message_id(event) for event in events]
     plan = build_plan(events, duplicate=args.duplicate, shuffle=args.shuffle, seed=args.seed)
-
-    def report(i: int, event: Event, result: str) -> None:
-        print(f"[{i + 1}/{len(plan)}] {event.message_id or '-'}: {result}")
-
     if args.dry_run:
-        from .pubsub import publishable_attributes
+        return _print_plan(plan, to_topic=bool(args.topic))
+    return _replay_to_push(args, plan) if args.push else _replay_to_topic(args, plan)
 
-        for i, event in enumerate(plan):
-            dropped = publishable_attributes(event.attributes)[1] if args.topic else []
-            note = f" (leaving out reserved attributes: {', '.join(dropped)})" if dropped else ""
-            report(i, event, f"would send {preview(event)}{note}")
-        return 0
+
+def _refuse_push_options(args: argparse.Namespace) -> None:
+    names = ("attempts", "min_backoff", "max_backoff", "ack_deadline", "concurrency", "header", "no_wrapper")
+    names += ("dead_letter",)
+    used = [f"--{name.replace('_', '-')}" for name in names if getattr(args, name) is not None]
+    if used:
+        raise ValueError(f"{', '.join(used)} works only with --push; for a topic, its subscriptions decide")
+
+
+def _line(i: int, plan: list[Event], result: str) -> str:
+    return f"[{i + 1}/{len(plan)}] {plan[i].message_id or '-'}: {result}"
+
+
+def _print_plan(plan: list[Event], *, to_topic: bool) -> int:
+    from .pubsub import publishable_attributes
+
+    for i, event in enumerate(plan):
+        dropped = publishable_attributes(event.attributes)[1] if to_topic else []
+        note = f" (leaving out reserved attributes: {', '.join(dropped)})" if dropped else ""
+        print(_line(i, plan, f"would send {preview(event)}{note}"))
+    return 0
+
+
+def _replay_to_topic(args: argparse.Namespace, plan: list[Event]) -> int:
+    from .pubsub import TopicPublisher, connect
 
     sent = 0
 
-    def count(i: int, event: Event, result: str) -> None:
+    def report(i: int, event: Event, result: str) -> None:
         nonlocal sent
         sent += 1
-        report(i, event, result)
+        print(_line(i, plan, result))
 
+    topic = _path(args, "topics", args.topic)
+    connect(args.emulator)
+    _use_region(args, topic)
     try:
-        if args.push:
-            run_plan(
-                plan, PushSender(args.push, subscription=args.subscription), delay=args.delay, report=count
-            )
-        else:
-            from .pubsub import TopicPublisher, connect
-
-            topic = _path(args, "topics", args.topic)
-            connect(args.emulator)
-            _use_region(args, topic)
-            TopicPublisher(topic).send_all(plan, delay=args.delay, report=count)
+        TopicPublisher(topic).send_all(plan, delay=args.delay, report=report)
     finally:
         if 0 < sent < len(plan):
             print(f"Stopped after {sent} of {len(plan)} message(s).", file=sys.stderr)
     return 0
+
+
+def _replay_to_push(args: argparse.Namespace, plan: list[Event]) -> int:
+    """Deliver ``plan`` and sum it up; the exit code is 1 when a message was not acked in the end."""
+    min_backoff = 1.0 if args.min_backoff is None else args.min_backoff
+    max_backoff = max(60.0, min_backoff) if args.max_backoff is None else args.max_backoff
+    retry = RetryPolicy(args.attempts or 1, min_backoff, max_backoff)
+    sender = PushSender(
+        args.push,
+        subscription=args.subscription,
+        ack_deadline=10.0 if args.ack_deadline is None else args.ack_deadline,
+        headers=dict(args.header or []),
+        number_attempts=retry.attempts > 1,
+        wrapped=not args.no_wrapper,
+    )
+    if args.dead_letter:
+        check_output(args.dead_letter)
+    sender.check()
+    acked, deliveries = 0, 0
+    failed: list[int] = []
+
+    def report(delivery: Delivery) -> None:
+        nonlocal acked, deliveries
+        deliveries += 1
+        result = f"{delivery.answer.text} ({'ack' if delivery.answer.acked else 'nack'})"
+        if retry.attempts > 1:
+            result += f", attempt {delivery.attempt} of {retry.attempts}"
+        if delivery.answer.acked:
+            acked += 1
+        elif delivery.retry_in is None:
+            failed.append(delivery.index)
+        else:
+            result += f", next in {delivery.retry_in:g} s"
+        print(_line(delivery.index, plan, f"{result} [{delivery.seconds * 1000:.0f} ms]"), flush=True)
+
+    try:
+        deliver(plan, sender, retry=retry, concurrency=args.concurrency or 1, delay=args.delay, report=report)
+    finally:
+        unfinished = len(plan) - acked - len(failed)
+        print(
+            f"{len(plan)} message(s): {acked} acked, {len(failed)} not acked"
+            + (f", {unfinished} unfinished" if unfinished else "")
+            + f"; {deliveries} delivery attempt(s)"
+        )
+        if args.dead_letter and failed:
+            once = {plan[i].message_id: plan[i] for i in sorted(failed)}  # duplicates share the id
+            write_recording(args.dead_letter, once.values())
+            print(f"Wrote {len(once)} message(s) that were not acked to {args.dead_letter}")
+    return 1 if failed else 0
 
 
 def positive_int(text: str) -> int:
@@ -267,6 +330,13 @@ def seconds(text: str) -> float:
     if not 0 <= value < float("inf"):
         raise argparse.ArgumentTypeError("must be 0 or more seconds")
     return value
+
+
+def header(text: str) -> tuple[str, str]:
+    try:
+        return parse_header(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def _add_existing_file_options(command: argparse.ArgumentParser) -> None:
@@ -368,6 +438,50 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--shuffle", action="store_true", help="send in random order")
     replay.add_argument("--seed", type=int, help="seed for --shuffle, to repeat the same order")
     replay.add_argument("--delay", type=seconds, default=0.0, metavar="SEC", help="pause between messages")
+    push = replay.add_argument_group(
+        "push delivery",
+        "Behave like a push subscription. Pub/Sub's own backoff defaults are 10 and 600 seconds.",
+    )
+    push.add_argument(
+        "--attempts",
+        type=positive_int,
+        metavar="N",
+        help="deliver a nacked message up to N times (default: 1)",
+    )
+    push.add_argument(
+        "--min-backoff", type=seconds, metavar="SEC", help="wait before the second attempt (default: 1)"
+    )
+    push.add_argument(
+        "--max-backoff", type=seconds, metavar="SEC", help="the wait doubles up to this (default: 60)"
+    )
+    push.add_argument(
+        "--ack-deadline",
+        type=seconds,
+        metavar="SEC",
+        help="no answer within this time is a nack (default: 10)",
+    )
+    push.add_argument(
+        "--concurrency", type=positive_int, metavar="N", help="deliveries in flight at once (default: 1)"
+    )
+    push.add_argument(
+        "--header",
+        action="append",
+        type=header,
+        metavar="'NAME: VALUE'",
+        help="add an HTTP header (repeatable)",
+    )
+    push.add_argument(
+        "--no-wrapper",
+        action="store_true",
+        default=None,
+        help="send the bare payload, with attributes and metadata in HTTP headers",
+    )
+    push.add_argument(
+        "--dead-letter",
+        type=Path,
+        metavar="FILE",
+        help="record the messages that were not acked in this file",
+    )
     replay.add_argument("--dry-run", action="store_true", help="print what would be sent")
     replay.add_argument("--emulator", metavar="HOST:PORT", help="use the Pub/Sub emulator at this address")
     replay.add_argument(
