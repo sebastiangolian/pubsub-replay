@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 
 from .connection import client_options
 from .recording import Event
@@ -15,6 +17,9 @@ class TopicPublisher:
     # Pub/Sub accepts 1000 messages and 10 MB in one request.
     BATCH_MESSAGES = 100
     BATCH_BYTES = 5_000_000
+    # One request holds one ordering key, so keys are sent side by side, this many messages at a time.
+    WINDOW_MESSAGES = 1000
+    REQUESTS_AT_ONCE = 16
 
     def __init__(self, topic: str):
         from google.cloud import pubsub_v1
@@ -30,34 +35,69 @@ class TopicPublisher:
         report: Callable[[int, Event, str], None] = lambda i, event, result: None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        """Publish in order: one by one with a ``delay``, otherwise many messages per request."""
+        """Publish one by one in the order of the plan with a ``delay``, otherwise many messages at a time.
+
+        Without a delay the order holds within an ordering key, and among messages that have none, which is
+        more than Pub/Sub promises to keep. Results are reported in the order of the plan.
+        """
         for i, event in enumerate(plan):
             if not event.data and not publishable_attributes(event.attributes)[0]:
                 raise ValueError(f"message {i + 1} of {len(plan)} has no data and no attributes to publish")
-        sent = 0
-        for batch in self._batches(plan, 1 if delay else self.BATCH_MESSAGES):
-            if sent and delay:
-                sleep(delay)
-            for event, message_id in zip(batch, self._publish(batch), strict=True):
-                dropped = publishable_attributes(event.attributes)[1]
-                note = f" (left out reserved attributes: {', '.join(dropped)})" if dropped else ""
-                report(sent, event, f"published as {message_id}{note}")
-                sent += 1
+        window = 1 if delay else self.WINDOW_MESSAGES
+        with ThreadPoolExecutor(max_workers=self.REQUESTS_AT_ONCE) as pool:
+            for start in range(0, len(plan), window):
+                if start and delay:
+                    sleep(delay)
+                message_ids: dict[int, str] = {}
+                try:
+                    self._send_window(plan, range(start, min(start + window, len(plan))), pool, message_ids)
+                finally:  # after a failure, say which messages did get through
+                    for i, message_id in sorted(message_ids.items()):
+                        dropped = publishable_attributes(plan[i].attributes)[1]
+                        note = f" (left out reserved attributes: {', '.join(dropped)})" if dropped else ""
+                        report(i, plan[i], f"published as {message_id}{note}")
 
-    def _batches(self, plan: list[Event], max_messages: int) -> Iterator[list[Event]]:
-        """Split ``plan`` without reordering it; one request may only hold one ordering key."""
-        batch: list[Event] = []
+    def _send_window(
+        self, plan: list[Event], window: range, pool: ThreadPoolExecutor, message_ids: dict[int, str]
+    ) -> None:
+        """Publish the messages of ``window`` and put their ids in ``message_ids`` as they come."""
+        lanes: dict[str, list[int]] = {}
+        for i in window:
+            lanes.setdefault(plan[i].ordering_key, []).append(i)
+        stopped = threading.Event()
+
+        def send(lane: list[int]) -> None:
+            for batch in self._batches(plan, lane):
+                if stopped.is_set():
+                    return
+                try:
+                    message_ids.update(zip(batch, self._publish([plan[i] for i in batch]), strict=True))
+                except BaseException:
+                    stopped.set()
+                    raise
+
+        if len(lanes) == 1:
+            send(next(iter(lanes.values())))
+            return
+        futures = [pool.submit(send, lane) for lane in lanes.values()]
+        try:
+            for future in futures:
+                future.result()
+        finally:  # after an error or Ctrl+C, requests already under way finish and no other starts
+            stopped.set()
+            for future in futures:
+                future.exception()
+
+    def _batches(self, plan: list[Event], lane: list[int]) -> Iterator[list[int]]:
+        """Split a lane of message indexes into requests, without reordering it."""
+        batch: list[int] = []
         size = 0
-        for event in plan:
-            if batch and (
-                len(batch) == max_messages
-                or event.ordering_key != batch[0].ordering_key
-                or size + len(event.data) > self.BATCH_BYTES
-            ):
+        for i in lane:
+            if batch and (len(batch) == self.BATCH_MESSAGES or size + len(plan[i].data) > self.BATCH_BYTES):
                 yield batch
                 batch, size = [], 0
-            batch.append(event)
-            size += len(event.data)
+            batch.append(i)
+            size += len(plan[i].data)
         if batch:
             yield batch
 
