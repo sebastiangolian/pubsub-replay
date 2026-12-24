@@ -6,7 +6,7 @@ from google.api_core import exceptions
 from google.auth import exceptions as auth_exceptions
 from google.cloud import pubsub_v1
 
-from pubsub_replay import connection, publish
+from pubsub_replay import connection, publish, pubsub
 from pubsub_replay.recording import Event
 
 TOPIC = "projects/p/topics/t"
@@ -202,3 +202,97 @@ def test_connect_reports_missing_credentials(no_emulator, monkeypatch):
 
 def _raise(error):
     raise error
+
+
+class FakeSubscriber:
+    """Answers ``pull`` with the next of ``answers``: an exception to raise or a list of payloads."""
+
+    answers: list = []
+    ack_error: Exception | None = None
+    calls: list = []
+
+    def __init__(self, **options):
+        pass
+
+    def pull(self, request, timeout, retry):
+        answer = self.answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return SimpleNamespace(received_messages=[self.received(data) for data in answer])
+
+    def received(self, data):
+        message = SimpleNamespace(
+            message_id=data.decode(), data=data, attributes={}, ordering_key="", publish_time=None
+        )
+        return SimpleNamespace(ack_id=f"ack-{data.decode()}", message=message)
+
+    def acknowledge(self, request, timeout):
+        self.calls.append(("ack", request["ack_ids"]))
+        if self.ack_error:
+            error, FakeSubscriber.ack_error = self.ack_error, None
+            raise error
+
+    def modify_ack_deadline(self, request, retry, timeout):
+        self.calls.append(("release", request["ack_ids"]))
+
+    def close(self):
+        self.calls.append(("close",))
+
+
+@pytest.fixture
+def subscriber(monkeypatch):
+    monkeypatch.setattr(pubsub_v1, "SubscriberClient", FakeSubscriber)
+    monkeypatch.setattr(pubsub.time, "sleep", lambda seconds: None)
+    FakeSubscriber.answers, FakeSubscriber.calls, FakeSubscriber.ack_error = [], [], None
+    return FakeSubscriber
+
+
+def pull(*, max_messages=2, ack=True, **options):
+    return list(
+        pubsub.pull_events(
+            "projects/p/subscriptions/s", max_messages=max_messages, ack=ack, idle_timeout=None, **options
+        )
+    )
+
+
+def test_pull_goes_on_after_an_outage_and_says_so_once(subscriber):
+    down = exceptions.ServiceUnavailable("connection refused")
+    subscriber.answers = [[b"1"], down, down, down, [], [b"2"]]
+    notes = []
+
+    events = pull(notify=notes.append)
+
+    assert [event.data for event in events] == [b"1", b"2"]
+    assert notes == [
+        "Pub/Sub does not answer, still trying: 503 connection refused",
+        "Pub/Sub answers again.",
+    ]
+
+
+def test_pull_records_a_message_once_when_its_ack_was_lost(subscriber):
+    subscriber.answers = [[b"1"], [b"1", b"2"]]
+    subscriber.ack_error = exceptions.ServiceUnavailable("gone")
+
+    assert [event.data for event in pull()] == [b"1", b"2"]
+    assert subscriber.calls == [("ack", ["ack-1"]), ("ack", ["ack-1", "ack-2"]), ("close",)]
+
+
+def test_pull_without_ack_releases_what_it_took(subscriber):
+    subscriber.answers = [[b"1"], [b"2", b"3"]]
+
+    assert [event.data for event in pull(ack=False)] == [b"1", b"2"]
+    assert subscriber.calls == [("release", ["ack-1", "ack-3", "ack-2"]), ("close",)]
+
+
+def test_pull_ends_quietly_on_ctrl_c_and_releases(subscriber):
+    subscriber.answers = [[b"1"], KeyboardInterrupt()]
+
+    assert [event.data for event in pull(ack=False)] == [b"1"]
+    assert subscriber.calls == [("release", ["ack-1"]), ("close",)]
+
+
+def test_pull_fails_when_the_subscription_is_gone(subscriber):
+    subscriber.answers = [exceptions.NotFound("no subscription")]
+
+    with pytest.raises(exceptions.NotFound):
+        pull()

@@ -323,3 +323,22 @@ def test_a_running_tap_is_listed_with_its_start(tmp_path, pubsub):
     process.communicate(timeout=20)
 
     assert abs((datetime.now(UTC) - tap.started).total_seconds()) < 30
+
+
+def test_tap_whose_subscription_is_deleted_reports_what_it_has(tmp_path, pubsub):
+    from pubsub_replay.pubsub import list_tap_subscriptions
+
+    publisher, subscriber, topic_with_subscription = pubsub
+    topic, _ = topic_with_subscription()
+    process = tap_process(topic, tmp_path / "tap.jsonl")
+    publisher.publish(topic, b"hello").result()
+    assert "hello" in process.stdout.readline()
+
+    [tap] = [tap for tap in list_tap_subscriptions(PROJECT) if topic.rsplit("/", 1)[-1] in tap.name]
+    subscriber.delete_subscription(request={"subscription": tap.name})
+    output, errors = process.communicate(timeout=30)
+
+    assert process.returncode == 1
+    assert "Recorded 1 message(s)" in output
+    assert "error: 404" in errors
+    assert "could not delete" not in errors
