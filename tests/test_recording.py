@@ -371,3 +371,11 @@ def test_redact_reaches_into_json_encoded_several_times(times):
     assert b"a@b.pl" not in alone.data + inside.data
     assert REDACTED.encode() in alone.data and REDACTED.encode() in inside.data
     assert unread == []
+
+
+def test_redact_reads_json_in_a_string_with_an_unpaired_surrogate():
+    event = Event(rb'{"note": "{\"email\": \"SECRET\", \"t\": \"\ud83d\"}"}')
+
+    redacted = redact_event(event, {"email"})
+
+    assert json.loads(json.loads(redacted.data)["note"]) == {"email": "***REDACTED***", "t": "\ud83d"}

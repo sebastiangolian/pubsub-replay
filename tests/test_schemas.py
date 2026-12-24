@@ -123,26 +123,28 @@ def test_raw_ignores_the_schema(tmp_path):
 
 
 def test_redact_reaches_every_place_in_a_protobuf_message():
-    redacted = PROTO.codec.decode(PROTO.codec.redact(PROTO.codec.encode(LOGIN), {"email", "emails", "count"}))
+    redacted = PROTO.codec.decode(
+        redact_event(Event(PROTO.codec.encode(LOGIN), schema=PROTO), {"email", "emails", "count"}).data
+    )
 
     assert redacted == {
         **{k: v for k, v in LOGIN.items() if k != "count"},
         "profile": {"email": REDACTED, "age": 30},
         "others": [{"email": REDACTED}, {"age": 5}],
         "labels": {"email": REDACTED, "plan": "pro"},
-        "emails": [REDACTED, REDACTED],
+        "emails": [REDACTED],
         "by_name": {"x": {"email": REDACTED}},
     }
 
 
 def test_redact_accepts_the_json_name_of_a_protobuf_field():
-    data = PROTO.codec.redact(PROTO.codec.encode({"user_id": "u1"}), {"userId"})
+    data = redact_event(Event(PROTO.codec.encode({"user_id": "u1"}), schema=PROTO), {"userId"}).data
 
     assert PROTO.codec.decode(data) == {"user_id": REDACTED}
 
 
 def test_redact_reaches_every_place_in_an_avro_record():
-    data = AVRO.codec.redact(avro_payload(), {"email", "age", "token", "at", "kind"})
+    data = redact_event(Event(avro_payload(), schema=AVRO), {"email", "age", "token", "at", "kind"}).data
 
     assert b"@" not in data
     redacted = AVRO.codec.decode(data)
@@ -325,7 +327,7 @@ def test_avro_that_json_cannot_tell_apart_does_not_survive():
     ],
 )
 def test_redact_in_a_union_of_records(data, expected):
-    assert UNION.codec.decode(UNION.codec.redact(data, {"id"}))["event"] == expected
+    assert UNION.codec.decode(redact_event(Event(data, schema=UNION), {"id"}).data)["event"] == expected
 
 
 def test_redact_an_avro_uuid():
@@ -339,11 +341,21 @@ def test_redact_an_avro_uuid():
     assert schema.codec.decode(redacted.data) == {"id": "00000000-0000-0000-0000-000000000000"}
 
 
-def test_a_payload_that_cannot_be_masked_is_replaced_as_a_whole():
+def test_a_required_protobuf_field_is_set_to_its_default():
     schema = Schema("s", "protobuf", 'syntax = "proto2"; message A { required int64 ssn = 1; }')
     data = schema.codec.encode({"ssn": 123456789})
 
-    assert redact_event(Event(data, schema=schema), {"ssn"}) == Event(REDACTED.encode())
+    redacted = redact_event(Event(data, schema=schema), {"ssn"})
+
+    assert schema.codec.decode(redacted.data) == {"ssn": "0"}
+
+
+def test_a_payload_that_cannot_be_masked_is_replaced_as_a_whole():
+    definition = 'syntax = "proto2"; message A { required B b = 1; message B { required int64 ssn = 1; } }'
+    schema = Schema("s", "protobuf", definition)
+    data = schema.codec.encode({"b": {"ssn": 123456789}})
+
+    assert redact_event(Event(data, schema=schema), {"b"}) == Event(REDACTED.encode())
 
 
 def test_avro_nan_becomes_standard_json():
@@ -385,7 +397,9 @@ def test_redact_does_not_miss_what_is_packed_in_an_any():
     detail = {"@type": "type.googleapis.com/google.protobuf.Struct", "value": {"email": "a@b.pl"}}
     event = Event(schema.codec.encode({"detail": detail}), schema=schema)
 
-    assert redact_event(event, {"email"}) == Event(REDACTED.encode())
+    redacted = redact_event(event, {"email"})
+
+    assert schema.codec.decode(redacted.data) == {"detail": {**detail, "value": {"email": REDACTED}}}
     assert redact_event(event, {"phone"}) == event
 
 
@@ -468,12 +482,79 @@ def test_json_that_does_not_fit_its_schema_is_masked_all_the_same():
     assert json.loads(redacted.data) == {"unknown": 1, "count": REDACTED}
 
 
-def test_the_schema_of_json_is_not_fetched_when_nothing_is_masked():
-    asked = []
+def record(**fields):
+    return {"type": "record", "name": "R", "fields": [{"name": k, "type": t} for k, t in fields.items()]}
 
-    redact_event(json_encoded({"count": 5}), {"email"}, json_schema=asked.append)
 
-    assert asked == []
+HIDDEN = '{"email": "SECRET"}'
+ANY = """import "google/protobuf/any.proto";
+    message M { message I { string note = 1; } google.protobuf.Any p = 1; }"""
+USER = {"type": "record", "name": "V", "fields": [{"name": "email", "type": "string"}]}
+
+
+@pytest.mark.parametrize(
+    ("type", "definition", "message", "expected"),
+    [
+        (  # a small long comes back from Avro as an int
+            "avro",
+            record(email=["int", "long"], n="string"),
+            {"email": {"long": 777}, "n": "a"},
+            {"email": {"int": 0}, "n": "a"},
+        ),
+        (  # the type that is masked is not the one the marker has
+            "avro",
+            record(email=["null", "string", "int"]),
+            {"email": {"int": 777}},
+            {"email": {"string": REDACTED}},
+        ),
+        ("avro", record(blob="bytes"), {"blob": HIDDEN}, {"blob": f'{{"email":"{REDACTED}"}}'}),
+        (  # the record could be taken for the map
+            "avro",
+            record(u=[{"type": "map", "values": "string"}, {**record(user=USER), "name": "U"}]),
+            {"u": {"U": {"user": {"email": "SECRET"}}}},
+            {"u": {"U": {"user": {"email": REDACTED}}}},
+        ),
+        (  # another name in JSON
+            "protobuf",
+            'message M { message U { string email = 1; int32 age = 2; } U u = 1 [json_name = "customer"]; }',
+            {"customer": {"email": "SECRET", "age": 3}},
+            {"customer": {"email": REDACTED, "age": 3}},
+        ),
+        (
+            "protobuf",
+            'message M { string email = 1 [json_name = "mail"]; string n = 2; }',
+            {"mail": "SECRET", "n": "a"},
+            {"mail": REDACTED, "n": "a"},
+        ),
+        (  # names that differ only in how they are spelled
+            "protobuf",
+            "message M { message U { string email = 1; } U user_info = 1; string userinfo = 2; }",
+            {"userInfo": {"email": "SECRET"}, "userinfo": "b"},
+            {"userInfo": {"email": REDACTED}, "userinfo": "b"},
+        ),
+        (
+            "protobuf",
+            ANY,
+            {"p": {"@type": "type.googleapis.com/M.I", "note": HIDDEN}},
+            {"p": {"@type": "type.googleapis.com/M.I", "note": f'{{"email":"{REDACTED}"}}'}},
+        ),
+        (  # a message that looks like a list, as it has something called add
+            "protobuf",
+            "message M { message O { int32 add = 1; } O op = 1; int32 email = 2; }",
+            {"op": {"add": 3}, "email": 777},
+            {"op": {"add": 3}},
+        ),
+    ],
+)
+def test_nothing_to_mask_gets_past_a_schema(type, definition, message, expected):
+    if type == "protobuf":
+        definition = 'syntax = "proto3"; ' + definition
+    schema = Schema("s", type, definition if type == "protobuf" else json.dumps(definition))
+    packed = schema.codec.encode(message)
+
+    assert redacted_json(message, {"email"}, schema) == expected
+    binary = redact_event(Event(packed, schema=schema), {"email"})
+    assert binary == Event(schema.codec.encode(expected), schema=schema)
 
 
 def test_json_is_masked_with_a_warning_when_its_schema_cannot_be_read():

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .redaction import REDACTED, Keys, redact_json, redact_text
-from .schemas import CODECS, Schema, redact_schema_json
+from .schemas import CODECS, Schema, redact_binary, redact_schema_json
 
 
 @dataclass
@@ -293,7 +293,7 @@ def redact_event(
 
     ``unread`` is told about an event whose payload is neither and so was not looked into. A payload with a
     schema that has no masked form is replaced as a whole. ``json_schema`` finds the schema of a JSON event,
-    so that a masked value is one the topic accepts; it is asked only when there is something to mask.
+    so that a masked value is one the topic accepts.
     """
     if not keys:
         return event
@@ -302,7 +302,7 @@ def redact_event(
     event = replace(event, attributes=attributes)
     if event.schema:
         try:
-            data = event.schema.codec.redact(event.data, names)
+            data = redact_binary(event.schema.codec, event.data, names)
             if event.schema.codec.survives(data):
                 return replace(event, data=data)
         except Exception:  # whatever went wrong, the payload must not get out as it is
@@ -313,7 +313,7 @@ def redact_event(
         if event.data:
             unread(event)
         return event
-    if redacted != event.data and (schema := json_schema(event)):
+    if schema := json_schema(event):
         try:
             redacted = redact_schema_json(schema.codec, event.data, names)
         except Exception:  # it does not fit the schema, so mask it as any other JSON
