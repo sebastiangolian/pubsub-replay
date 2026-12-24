@@ -1,0 +1,74 @@
+import json
+
+import pytest
+
+from pubsub_replay.edit import parse_assignment, set_value
+from pubsub_replay.recording import Event
+from pubsub_replay.schemas import Schema
+
+EVENT = Event(b'{"user": {"id": 1}, "items": [{"n": 1}, {"n": 2}]}', {"event": "created"}, "k", "7")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("data.user.id=7", ("data.user.id", 7)),
+        ('data.user.id="7"', ("data.user.id", "7")),
+        ("data.name=Ann = Bob", ("data.name", "Ann = Bob")),
+        ('data={"a": null}', ("data", {"a": None})),
+        ("attributes.a.b=", ("attributes.a.b", "")),
+    ],
+)
+def test_parse_assignment(text, expected):
+    assert parse_assignment(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text", ["data.x", "=1", "user.id=1", "attributes=1", "data..x=1", "ordering_key.x=1"]
+)
+def test_parse_assignment_refuses_other_paths(text):
+    with pytest.raises(ValueError, match="PATH=VALUE|cannot set"):
+        parse_assignment(text)
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "expected"),
+    [
+        ("data.user.id", 2, {"user": {"id": 2}, "items": [{"n": 1}, {"n": 2}]}),
+        ("data.user.name", "Ann", {"user": {"id": 1, "name": "Ann"}, "items": [{"n": 1}, {"n": 2}]}),
+        ("data.items.1.n", [3], {"user": {"id": 1}, "items": [{"n": 1}, {"n": [3]}]}),
+        ("data", {"a": 1}, {"a": 1}),
+    ],
+)
+def test_set_a_value_in_the_payload(path, value, expected):
+    assert json.loads(set_value(EVENT, path, value).data) == expected
+    assert json.loads(EVENT.data)["user"] == {"id": 1}
+
+
+def test_set_everything_else():
+    event = set_value(set_value(EVENT, "attributes.retry", 3), "attributes.event", "deleted")
+    event = set_value(set_value(event, "ordering_key", ""), "data", "plain")
+
+    assert event == Event(b"plain", {"event": "deleted", "retry": "3"}, "", "7")
+
+
+@pytest.mark.parametrize("path", ["data.nobody.id", "data.items.5.n", "data.items.x", "data.user.id.x"])
+def test_set_inside_something_that_is_not_there_fails(path):
+    with pytest.raises(ValueError, match="there is no data"):
+        set_value(EVENT, path, 1)
+
+
+def test_set_inside_a_payload_that_is_not_json_fails():
+    with pytest.raises(ValueError, match="the payload is text, not JSON"):
+        set_value(Event(b"hello"), "data.x", 1)
+
+
+def test_set_a_value_in_a_payload_with_a_schema():
+    schema = Schema("s", "protobuf", 'syntax = "proto3"; message A { string id = 1; int32 n = 2; }')
+    event = Event(schema.codec.encode({"id": "a", "n": 1}), schema=schema)
+
+    changed = set_value(event, "data.n", 5)
+
+    assert schema.codec.decode(changed.data) == {"id": "a", "n": 5}
+    with pytest.raises(ValueError, match="does not fit the schema"):
+        set_value(event, "data.n", "many")

@@ -12,21 +12,22 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import __version__
-from .push import DEFAULT_SUBSCRIPTION, PushSender, parse_header, with_message_id
+from .api import prepare
+from .edit import parse_assignment
+from .push import DEFAULT_SUBSCRIPTION, PushSender, parse_header
 from .recording import (
     Event,
     can_redact,
     check_output,
-    iter_selected,
     preview,
     read_recording,
     redact_event,
     write_recording,
 )
-from .replay import Delivery, RetryPolicy, build_plan, deliver
+from .replay import Delivery, RetryPolicy, deliver
 
 if TYPE_CHECKING:
     from .pubsub import TopicInfo
@@ -248,10 +249,15 @@ def _cmd_show(args: argparse.Namespace) -> int:
 def _cmd_replay(args: argparse.Namespace) -> int:
     if args.topic:
         _refuse_push_options(args)
-    events = list(iter_selected(read_recording(args.file), args.select))
-    if args.push:
-        events = [with_message_id(event) for event in events]
-    plan = build_plan(events, duplicate=args.duplicate, shuffle=args.shuffle, seed=args.seed)
+    plan = prepare(
+        read_recording(args.file),
+        select=args.select,
+        set=dict(args.set or []),
+        duplicate=args.duplicate,
+        shuffle=args.shuffle,
+        seed=args.seed,
+        push=bool(args.push),
+    )
     if args.dry_run:
         return _print_plan(plan, to_topic=bool(args.topic))
     return _replay_to_push(args, plan) if args.push else _replay_to_topic(args, plan)
@@ -383,6 +389,13 @@ def moment(text: str) -> datetime:
     return time
 
 
+def assignment(text: str) -> tuple[str, Any]:
+    try:
+        return parse_assignment(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 def header(text: str) -> tuple[str, str]:
     try:
         return parse_header(text)
@@ -494,6 +507,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     replay.add_argument(
         "--select", metavar="0,2-4,7-", help="replay only these messages (numbered as in `show`)"
+    )
+    replay.add_argument(
+        "--set",
+        action="append",
+        type=assignment,
+        metavar="PATH=VALUE",
+        help="change a value in every message, e.g. data.user.id=7 or attributes.event=x (repeatable)",
     )
     replay.add_argument(
         "--duplicate", type=positive_int, default=1, metavar="N", help="send each message N times"

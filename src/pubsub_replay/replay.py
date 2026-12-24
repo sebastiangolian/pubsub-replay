@@ -7,7 +7,7 @@ import random
 import time
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Executor, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -20,6 +20,7 @@ class Answer:
 
     acked: bool
     text: str
+    status: int | None = None  # the HTTP status, if there was an answer
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,14 @@ class Delivery:
     answer: Answer
     seconds: float
     retry_in: float | None = None  # None: acked, or out of attempts
+
+    @property
+    def acked(self) -> bool:
+        return self.answer.acked
+
+    @property
+    def status(self) -> int | None:
+        return self.answer.status
 
 
 @dataclass(frozen=True)
@@ -51,6 +60,18 @@ class RetryPolicy:
     def backoff(self, attempt: int) -> float:
         """How long to wait after failed attempt number ``attempt``: doubles up to the maximum."""
         return min(self.max_backoff, self.min_backoff * 2 ** min(attempt - 1, 60))
+
+
+class _InThisThread(Executor):
+    """Runs a delivery right away, so that a consumer called in-process shares the caller's thread."""
+
+    def submit(self, fn, /, *args, **kwargs) -> Future:
+        future: Future = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except Exception as e:
+            future.set_exception(e)
+        return future
 
 
 class Sender(Protocol):
@@ -103,7 +124,7 @@ def deliver(
         started = time.monotonic()
         return sender.send(plan[i], attempts[i]), time.monotonic() - started
 
-    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+    with _InThisThread() if concurrency == 1 else ThreadPoolExecutor(max_workers=concurrency) as pool:
         while ready or waiting or running:
             now = time.monotonic()
             while waiting and waiting[0][0] <= now:
