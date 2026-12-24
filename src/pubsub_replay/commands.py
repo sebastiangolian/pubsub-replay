@@ -29,6 +29,7 @@ from .recording import (
     selected_indexes,
     write_recording,
 )
+from .redaction import Keys
 from .replay import Delivery, RetryPolicy, deliver
 from .schemas import Schema
 
@@ -105,13 +106,18 @@ def _use_region(args: argparse.Namespace, topic: str | None) -> None:
 
 
 def _redacted(
-    events: Iterable[Event], keys: set[str], json_schema: Callable[[Event], Schema | None]
+    events: Iterable[Event], names: list[str], json_schema: Callable[[Event], Schema | None]
 ) -> Iterator[Event]:
+    keys = Keys(names)
     unread: list[Event] = []
+    any_event = False
     try:
         for event in events:
+            any_event = True
             yield redact_event(event, keys, unread.append, json_schema)
     finally:
+        if any_event and (missing := keys.missing(names)):
+            _warn(f"nothing was masked for --redact {', '.join(missing)}: no message had it as a key")
         if unread:
             _warn(f"{len(unread)} message(s) have a payload that --redact cannot read; it was not masked")
 
@@ -122,7 +128,7 @@ def _prepared(args: argparse.Namespace, events: Iterable[Event]) -> Iterator[Eve
     lookup = pubsub.SchemaLookup(warn=_warn)
     with_schema = pubsub.with_schemas(events, lookup, warn=_warn)
     return _redacted(
-        with_schema if args.redact or not args.raw else events, set(args.redact or []), lookup.for_json
+        with_schema if args.redact or not args.raw else events, args.redact or [], lookup.for_json
     )
 
 

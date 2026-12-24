@@ -396,3 +396,18 @@ def test_a_schema_that_is_not_a_name_is_a_mistake_in_the_line(tmp_path):
 )
 def test_preview_counts_the_escaped_characters(text, expected):
     assert preview(Event(text.encode()), width=5) == expected
+
+
+@pytest.mark.parametrize(
+    ("line", "error"),
+    [
+        ('{"data": "x", "encoding": ["json"]}', '"encoding" must be a string'),
+        ('{"data": ' + "[" * 100_000 + "]" * 100_000 + "}", "the data is nested too deeply"),
+    ],
+)
+def test_odd_lines_are_errors_that_name_the_line(tmp_path, line, error):
+    path = tmp_path / "events.jsonl"
+    path.write_text(line)
+
+    with pytest.raises(ValueError, match=f"events.jsonl:1: {error}"):
+        read_recording(path)

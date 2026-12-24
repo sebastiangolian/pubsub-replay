@@ -22,6 +22,10 @@ def filled(text: str) -> str:
     return text
 
 
+def key_names(text: str) -> list[str]:
+    return [filled(name).strip() for name in text.split(",")]
+
+
 def positive_int(text: str) -> int:
     value = int(text)
     if value < 1:
@@ -124,9 +128,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tap.add_argument(
         "--redact",
-        action="append",
-        metavar="KEY",
-        help="mask this key in attributes and payloads, however it is spelled (repeatable)",
+        action="extend",
+        type=key_names,
+        metavar="KEY[,KEY...]",
+        help="mask these keys in attributes and payloads, however they are spelled (repeatable)",
     )
     tap.add_argument("--raw", action="store_true", help="store payloads as base64, byte for byte")
     tap.add_argument(
@@ -163,9 +168,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     record.add_argument(
         "--redact",
-        action="append",
-        metavar="KEY",
-        help="mask this key in attributes and payloads, however it is spelled (repeatable)",
+        action="extend",
+        type=key_names,
+        metavar="KEY[,KEY...]",
+        help="mask these keys in attributes and payloads, however they are spelled (repeatable)",
     )
     record.add_argument("--raw", action="store_true", help="store payloads as base64, byte for byte")
     record.add_argument(

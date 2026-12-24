@@ -83,3 +83,7 @@ def test_set_a_value_in_a_payload_with_a_schema():
 def test_set_refuses_a_number_that_is_not_json():
     with pytest.raises(ValueError):
         set_value(EVENT, "data.user.id", float("inf"))
+
+
+def test_none_empties_a_text_field():
+    assert set_value(Event(b"x", message_id="1"), "message_id", None) == Event(b"x")
