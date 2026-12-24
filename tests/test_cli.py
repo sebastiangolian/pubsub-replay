@@ -10,6 +10,7 @@ import pytest
 from pubsub_replay import pubsub
 from pubsub_replay.cli import _cmd_cleanup, _path, _use_region, main
 from pubsub_replay.recording import Event, read_recording
+from pubsub_replay.schemas import Schema
 
 
 def write(path, *records):
@@ -280,7 +281,7 @@ def test_record_warns_when_redact_cannot_read_a_payload(tmp_path, pulled, capsys
 
     assert main(["record", "projects/p/subscriptions/s", "-o", str(out), "--redact", "email"]) == 0
 
-    assert "1 message(s) have a payload that is not JSON" in capsys.readouterr().err
+    assert "1 message(s) have a payload that --redact cannot read" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("option", [["--duplicate", "0"], ["--delay", "-1"], ["--delay", "nan"]])
@@ -406,3 +407,27 @@ def test_dead_letters_keep_the_order_of_the_recording(tmp_path, push_endpoint):
     main(["replay", file, "--push", push_endpoint.url, "--concurrency", "4", "--dead-letter", str(dead)])
 
     assert [e.message_id for e in read_recording(dead)] == ["0", "1", "2", "3", "4", "5"]
+
+
+def test_record_decodes_and_redacts_a_payload_with_a_schema(tmp_path, pulled, monkeypatch, capsys):
+    definition = 'syntax = "proto3"; message Login { string user_id = 1; string email = 2; }'
+    monkeypatch.setattr(pubsub, "fetch_schema", lambda name: Schema(name, "protobuf", definition))
+    attributes = {
+        "googclient_schemaname": "projects/p/schemas/login",
+        "googclient_schemarevisionid": "r1",
+        "googclient_schemaencoding": "BINARY",
+    }
+    pulled.append(Event(b"\x0a\x02u1\x12\x06a@b.pl", attributes, message_id="1"))
+    out = tmp_path / "events.jsonl"
+
+    assert main(["record", "projects/p/subscriptions/s", "-o", str(out), "--redact", "email"]) == 0
+
+    schema, message = [json.loads(line) for line in out.read_text().splitlines()]
+    assert schema == {"schema": "projects/p/schemas/login@r1", "type": "protobuf", "definition": definition}
+    assert message["encoding"] == "protobuf"
+    assert message["schema"] == "projects/p/schemas/login@r1"
+    assert message["data"] == {"user_id": "u1", "email": "***REDACTED***"}
+    assert capsys.readouterr().err == ""
+
+    assert main(["show", str(out)]) == 0
+    assert '{"user_id": "u1", "email": "***REDACTED***"}\n1 message(s)' in capsys.readouterr().out

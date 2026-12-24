@@ -11,11 +11,12 @@ import re
 import secrets
 import socket
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .recording import Event
+from .schemas import Schema
 
 TAP_PREFIX = "pubsub-replay-tap"
 
@@ -307,6 +308,62 @@ def pull_events(
                 subscriber.acknowledge(request={"subscription": subscription, "ack_ids": ack_ids})
     finally:
         subscriber.close()
+
+
+def fetch_schema(name: str) -> Schema:
+    """Download a schema; ``name`` ends with ``@<revision>``."""
+    import grpc
+    from google.pubsub_v1 import SchemaServiceClient
+    from google.pubsub_v1.services.schema_service.transports import SchemaServiceGrpcTransport
+    from google.pubsub_v1.types import Schema as PubsubSchema
+
+    if emulator := os.environ.get("PUBSUB_EMULATOR_HOST"):  # unlike the other clients, this one ignores it
+        client = SchemaServiceClient(
+            transport=SchemaServiceGrpcTransport(channel=grpc.insecure_channel(emulator))
+        )
+    else:
+        client = SchemaServiceClient(client_options=_client_options())
+    with client:
+        schema = client.get_schema(name=name, timeout=30)
+    avro = schema.type_ == PubsubSchema.Type.AVRO
+    return Schema(name, "avro" if avro else "protobuf", schema.definition)
+
+
+def with_schemas(
+    events: Iterable[Event],
+    *,
+    fetch: Callable[[str], Schema] | None = None,
+    warn: Callable[[str], None] = lambda text: None,
+) -> Iterator[Event]:
+    """Attach its schema to every binary message of a topic with one, so that it is recorded readable.
+
+    A message whose schema cannot be fetched or does not describe all of it stays as it is, with a warning.
+    """
+    from google.api_core.exceptions import GoogleAPIError
+
+    schemas: dict[str, Schema | None] = {}
+    for event in events:
+        if event.attributes.get("googclient_schemaencoding") != "BINARY":
+            yield event
+            continue
+        name = event.attributes.get("googclient_schemaname", "")
+        if revision := event.attributes.get("googclient_schemarevisionid"):
+            name += f"@{revision}"
+        if name not in schemas:
+            try:
+                schemas[name] = (fetch or fetch_schema)(name)
+                _ = schemas[name].codec
+            except (GoogleAPIError, ValueError) as e:
+                schemas[name] = None
+                warn(f"payloads with the schema {name} are kept as base64: {e}")
+        schema = schemas[name]
+        try:
+            if schema and not schema.codec.survives(event.data):
+                raise ValueError("it has fields that the schema does not know")
+        except ValueError as e:
+            warn(f"message {event.message_id} is kept as base64: {e}")
+            schema = None
+        yield replace(event, schema=schema)
 
 
 class TopicPublisher:

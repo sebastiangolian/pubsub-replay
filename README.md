@@ -82,10 +82,22 @@ the topic's policy and switch to that endpoint on their own, and say so. Reading
 
 ### Topics with a schema
 
-Pub/Sub adds `googclient_schemaname`, `googclient_schemaencoding` and `googclient_schemarevisionid` to messages of
-topics with a schema, and they end up in the recording. It rejects attribute keys that start with `goog` on
-publish, so `replay --topic` leaves them out and lists them in its output. `--push` still sends them, as real push
-deliveries do. Binary (protobuf or Avro) payloads are stored as base64 for now.
+Messages of a topic with a [Pub/Sub schema](https://cloud.google.com/pubsub/docs/schemas) are often binary. With
+`pip install 'pubsub-replay[schemas]'`, `tap` and `record` download the schema and store such payloads as JSON that
+you can read, edit and `--redact`. This works for protobuf and Avro and needs `pubsub.schemas.get`. The schema goes
+into the recording too, so replaying needs no access to it:
+
+```json
+{"schema": "projects/my-proj/schemas/login@8b53e4a6", "type": "protobuf", "definition": "syntax = \"proto3\"; message Login { string user_id = 1; }"}
+{"message_id": "7", "attributes": {"event": "on-login"}, "encoding": "protobuf", "schema": "projects/my-proj/schemas/login@8b53e4a6", "data": {"user_id": "u1"}}
+```
+
+If a payload would lose something on the way to JSON and back, or the schema cannot be used, the message is stored
+as `base64` with a warning.
+
+Pub/Sub adds `googclient_schemaname`, `googclient_schemaencoding` and `googclient_schemarevisionid` to these
+messages, and they end up in the recording. It rejects attribute keys that start with `goog` on publish, so
+`replay --topic` leaves them out and lists them in its output. `--push` still sends them, as real push deliveries do.
 
 ## Recording format
 
@@ -96,7 +108,8 @@ Each line holds one message, see [examples/course-events.jsonl](examples/course-
 ```
 
 - `encoding` says how `data` is stored. `json` means a parsed JSON object or array, so you can edit it directly.
-  `text` means a UTF-8 string. `base64` is used for anything else, or for every message with `--raw`.
+  `text` means a UTF-8 string. `protobuf` and `avro` are for [topics with a schema](#topics-with-a-schema).
+  `base64` is used for anything else, or for every message with `--raw`.
 - A `json` payload is written back without whitespace when it is replayed. The value stays the same, but the bytes
   can differ. Record with `--raw` if the exact bytes matter. JSON that would not survive the round trip, such as
   numbers with more digits than a float holds or repeated keys, is stored as `text`.
@@ -105,8 +118,9 @@ Each line holds one message, see [examples/course-events.jsonl](examples/course-
 - Blank lines and lines that start with `//` are skipped, which lets you turn off a message without deleting it.
 - `record` and `tap` do not touch a file that already holds messages unless you pass `--append` or `--overwrite`,
   and even then only once the first message arrives.
-- `--redact KEY` masks that key in attributes and anywhere in JSON payloads before anything is written to disk.
-  It cannot look inside other payloads and warns when it meets one.
+- `--redact KEY` masks that key in attributes and anywhere in JSON payloads and those with a schema, before
+  anything is written to disk. A value in a schema that is not a string is left out or blanked instead. It cannot
+  look inside other payloads and warns when it meets one.
   Recordings are git-ignored by default (`*.jsonl`) because they can contain real data.
 
 ## Push delivery

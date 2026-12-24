@@ -164,3 +164,44 @@ def test_replay_to_a_topic_leaves_out_reserved_attributes(tmp_path, pubsub, caps
     assert "left out reserved attributes: googclient_schemaname" in capsys.readouterr().out
     response = subscriber.pull(request={"subscription": subscription, "max_messages": 1}, timeout=10)
     assert [dict(m.message.attributes) for m in response.received_messages] == [{"event": "x"}]
+
+
+def test_record_decodes_a_topic_with_an_avro_schema(tmp_path, pubsub, capsys):
+    """The emulator does not support protobuf schemas."""
+    import grpc
+    from google.pubsub_v1 import SchemaServiceClient
+    from google.pubsub_v1.services.schema_service.transports import SchemaServiceGrpcTransport
+
+    from pubsub_replay.cli import main
+    from pubsub_replay.recording import read_recording
+
+    publisher, subscriber, _ = pubsub
+    channel = grpc.insecure_channel(os.environ["PUBSUB_EMULATOR_HOST"])
+    schemas = SchemaServiceClient(transport=SchemaServiceGrpcTransport(channel=channel))
+    name = f"schema-{uuid.uuid4().hex[:8]}"
+    definition = json.dumps(
+        {"type": "record", "name": "Login", "fields": [{"name": "email", "type": "string"}]}
+    )
+    schema = schemas.create_schema(
+        parent=f"projects/{PROJECT}",
+        schema_id=name,
+        schema={"name": f"projects/{PROJECT}/schemas/{name}", "type_": "AVRO", "definition": definition},
+    )
+    topic, subscription = f"projects/{PROJECT}/topics/{name}", f"projects/{PROJECT}/subscriptions/{name}"
+    publisher.create_topic(
+        request={"name": topic, "schema_settings": {"schema": schema.name, "encoding": "BINARY"}}
+    )
+    subscriber.create_subscription(request={"name": subscription, "topic": topic})
+    publisher.publish(topic, b"\x0ca@b.pl").result()
+    recording = tmp_path / "events.jsonl"
+
+    assert main(["record", subscription, "-o", str(recording), "--ack", "--idle-timeout", "2"]) == 0
+
+    records = [json.loads(line) for line in recording.read_text().splitlines()]
+    assert json.loads(records[0]["definition"]) == json.loads(definition)
+    assert (records[1]["encoding"], records[1]["data"]) == ("avro", {"email": "a@b.pl"})
+    assert [event.data for event in read_recording(recording)] == [b"\x0ca@b.pl"]
+
+    # The topic checks what is published against the schema, so this also proves the bytes are right.
+    assert main(["replay", str(recording), "--topic", topic]) == 0
+    assert "published as" in capsys.readouterr().out
