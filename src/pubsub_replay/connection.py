@@ -14,7 +14,9 @@ _api_endpoint: str | None = None
 
 def use_emulator(host: str | None) -> None:
     """Point the Pub/Sub clients at an emulator; they read PUBSUB_EMULATOR_HOST when created."""
-    if host:
+    if host is not None:
+        if not host:  # e.g. an unset shell variable; going on would mean Google Cloud
+            raise ConnectionError("the emulator address is empty")
         os.environ["PUBSUB_EMULATOR_HOST"] = host
 
 
@@ -102,7 +104,8 @@ def subscription_topic(subscription: str) -> str | None:
 
     subscriber = pubsub_v1.SubscriberClient(client_options=client_options())
     try:
-        return subscriber.get_subscription(request={"subscription": subscription}).topic
+        topic = subscriber.get_subscription(request={"subscription": subscription}).topic
+        return None if topic == "_deleted-topic_" else topic
     except (exceptions.NotFound, exceptions.PermissionDenied):
         return None
     finally:

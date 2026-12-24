@@ -124,6 +124,7 @@ def test_selection_out_of_range_fails():
         b'{"price": 0.12345678901234567890}',
         b'{"big": 1e999}',
         b'{"nan": NaN}',
+        b'{"id": 12e34567890123456789012}',
         b'{"a": 1, "a": 2}',
         b'{"half": "\\ud800"}',
         b"[" * 100_000,
@@ -312,3 +313,46 @@ def test_an_event_is_reported_only_once_it_is_in_the_file(tmp_path):
     )
 
     assert seen == [1, 2]
+
+
+@pytest.mark.parametrize("key", ["user_email", "userEmail", "User-Email"])
+def test_redact_knows_every_spelling_of_a_key(key):
+    event = Event(
+        b'{"userEmail":"a","user_email":"b","USER_EMAIL":"c","email":"d"}', {"user-email": "e", "x": "f"}
+    )
+
+    redacted = redact_event(event, {key})
+
+    assert json.loads(redacted.data) == {
+        "userEmail": REDACTED,
+        "user_email": REDACTED,
+        "USER_EMAIL": REDACTED,
+        "email": "d",
+    }
+    assert redacted.attributes == {"user-email": REDACTED, "x": "f"}
+
+
+def test_redact_reaches_into_json_inside_a_string():
+    inner = json.dumps({"email": "a@b.pl", "n": 1})
+    event = Event(
+        json.dumps({"body": inner, "list": [json.dumps([inner])], "note": "{not json"}).encode(),
+        {"raw": inner},
+    )
+
+    redacted = redact_event(event, {"email"})
+
+    assert b"a@b.pl" not in redacted.data
+    assert "a@b.pl" not in redacted.attributes["raw"]
+    value = json.loads(redacted.data)
+    assert json.loads(value["body"]) == {"email": REDACTED, "n": 1}
+    assert value["note"] == "{not json"
+
+
+def test_exact_keeps_the_bytes_that_json_would_change(tmp_path):
+    path = tmp_path / "events.jsonl"
+    spaced, plain = b'{"b": 1.10,  "a": "\\u00e9"}', b'{"b":1.1}'
+
+    write_recording(path, [Event(spaced), Event(plain)], exact=True)
+
+    assert [json.loads(line)["encoding"] for line in path.read_text().splitlines()] == ["base64", "json"]
+    assert [event.data for event in read_recording(path)] == [spaced, plain]

@@ -17,13 +17,13 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Protocol
 
-REDACTED = "***REDACTED***"
+from .redaction import REDACTED, Keys, redact_text
 
 
 class Codec(Protocol):
     def decode(self, data: bytes) -> Any: ...
     def encode(self, value: Any) -> bytes: ...
-    def redact(self, data: bytes, keys: set[str]) -> bytes: ...
+    def redact(self, data: bytes, keys: Keys) -> bytes: ...
     def survives(self, data: bytes) -> bool:
         """Whether decoding and encoding ``data`` again keeps everything in it."""
 
@@ -81,15 +81,19 @@ class ProtobufCodec:
         except (ParseError, AttributeError, TypeError) as e:
             raise ValueError(f"the data does not fit the schema: {e}") from None
 
-    def redact(self, data: bytes, keys: set[str]) -> bytes:
+    def redact(self, data: bytes, keys: Keys) -> bytes:
         from google.protobuf.message import EncodeError
 
         message = self._parse(data)
         self._redact(message, keys)
         try:
-            return message.SerializeToString(deterministic=True)
+            redacted = message.SerializeToString(deterministic=True)
         except EncodeError as e:  # a field that proto2 requires
             raise ValueError(f"the schema needs a redacted field: {e}") from None
+        # JSON also shows what is packed inside a google.protobuf.Any, where the fields were not looked at.
+        if _is_exposed(self.decode(redacted), keys):
+            raise ValueError("a value to redact is packed inside another message")
+        return redacted
 
     def survives(self, data: bytes) -> bool:
         # Fields the schema does not know are kept by the parser but not by JSON.
@@ -103,7 +107,7 @@ class ProtobufCodec:
         except DecodeError as e:
             raise ValueError(f"the payload does not fit the schema: {e}") from None
 
-    def _redact(self, message: Any, keys: set[str]) -> None:
+    def _redact(self, message: Any, keys: Keys) -> None:
         for field, value in message.ListFields():
             is_map = field.message_type is not None and field.message_type.GetOptions().map_entry
             repeated = not is_map and hasattr(value, "append" if field.message_type is None else "add")
@@ -116,11 +120,16 @@ class ProtobufCodec:
                     setattr(message, field.name, REDACTED)
             elif is_map:
                 self._redact_map(field, value, keys)
+            elif field.type == field.TYPE_STRING:
+                if repeated:
+                    value[:] = [redact_text(item, keys) for item in value]
+                else:
+                    setattr(message, field.name, redact_text(value, keys))
             elif field.message_type is not None:
                 for item in value if repeated else [value]:
                     self._redact(item, keys)
 
-    def _redact_map(self, field: Any, entries: Any, keys: set[str]) -> None:
+    def _redact_map(self, field: Any, entries: Any, keys: Keys) -> None:
         value_field = field.message_type.fields_by_name["value"]
         for key in list(entries):
             if str(key) in keys:
@@ -130,6 +139,21 @@ class ProtobufCodec:
                     del entries[key]
             elif value_field.message_type is not None:
                 self._redact(entries[key], keys)
+            elif value_field.type == value_field.TYPE_STRING:
+                entries[key] = redact_text(entries[key], keys)
+
+
+def _is_exposed(value: Any, keys: Keys) -> bool:
+    if isinstance(value, list):
+        return any(_is_exposed(item, keys) for item in value)
+    if not isinstance(value, dict):
+        return False
+    return any(
+        any(item != REDACTED for item in (v if isinstance(v, list) else [v]))
+        if k in keys
+        else _is_exposed(v, keys)
+        for k, v in value.items()
+    )
 
 
 def _compile_proto(definition: str) -> bytes:
@@ -170,7 +194,7 @@ class AvroCodec:
         except Exception as e:  # fastavro lets all kinds of errors through for data of the wrong shape
             raise ValueError(f"the data does not fit the schema: {type(e).__name__}: {e}") from None
 
-    def redact(self, data: bytes, keys: set[str]) -> bytes:
+    def redact(self, data: bytes, keys: Keys) -> bytes:
         return self._write(self._redact(self._schema, self._read(data), keys))
 
     def survives(self, data: bytes) -> bool:
@@ -232,7 +256,9 @@ class AvroCodec:
             return [self._named[schema]]
         return [schema]
 
-    def _redact(self, schema: Any, value: Any, keys: set[str]) -> Any:
+    def _redact(self, schema: Any, value: Any, keys: Keys) -> Any:
+        if isinstance(value, str) and "string" in map(_kind, self._branches(schema)):
+            return redact_text(value, keys)
         if isinstance(value, tuple):  # one record of several in a union, with its name
             name, record = value
             [branch] = [b for b in self._branches(schema) if isinstance(b, dict) and b.get("name") == name]

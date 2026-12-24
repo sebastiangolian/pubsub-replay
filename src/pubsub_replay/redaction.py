@@ -1,0 +1,90 @@
+"""Masking values by the name of their key, before a message is written to disk."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable
+from typing import Any
+
+REDACTED = "***REDACTED***"
+
+
+class Keys(frozenset[str]):
+    """Names to mask. ``user_email`` also stands for ``userEmail``, ``User-Email`` and so on.
+
+    The same field is spelled differently in protobuf, in its JSON form and in attributes, and a value masked
+    needlessly does less harm than one that is missed.
+    """
+
+    def __new__(cls, names: Iterable[str]) -> Keys:
+        return super().__new__(cls, (_plain(name) for name in names))
+
+    def __contains__(self, name: object) -> bool:
+        return isinstance(name, str) and super().__contains__(_plain(name))
+
+
+def _plain(name: str) -> str:
+    return name.replace("_", "").replace("-", "").casefold()
+
+
+def redact_text(text: str, keys: Keys) -> str:
+    """Mask ``keys`` in a string that is itself a JSON object or array; return any other string as it is."""
+    if not text.lstrip().startswith(("{", "[")):
+        return text
+    try:
+        masked = redact_json(text.encode("utf-8"), keys)
+    except UnicodeEncodeError:  # an unpaired surrogate
+        return text
+    return text if masked is None else masked.decode("utf-8")
+
+
+class _Literal(str):
+    """A number exactly as it was written."""
+
+
+class _Members(list):
+    """The ``(key, value)`` pairs of a JSON object, repeated keys included."""
+
+
+def redact_json(data: bytes, keys: Keys) -> bytes | None:
+    """Mask ``keys`` anywhere in a JSON object or array and keep everything else as it is written.
+
+    Returns None if ``data`` is not one.
+    """
+
+    found = False
+
+    def mask(value: Any) -> Any:
+        nonlocal found
+        if isinstance(value, _Members):
+            found = found or any(k in keys for k, _ in value)
+            return _Members((k, REDACTED if k in keys else mask(v)) for k, v in value)
+        if isinstance(value, list):
+            return [mask(item) for item in value]
+        if isinstance(value, str) and not isinstance(value, _Literal):
+            masked_text = redact_text(value, keys)
+            found = found or masked_text != value
+            return masked_text
+        return value
+
+    def dump(value: Any) -> str:
+        if isinstance(value, _Members):
+            return "{" + ",".join(f"{json.dumps(k)}:{dump(v)}" for k, v in value) + "}"
+        if isinstance(value, list):
+            return "[" + ",".join(dump(item) for item in value) + "]"
+        return value if isinstance(value, _Literal) else json.dumps(value)
+
+    try:
+        value = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_Members,
+            parse_float=_Literal,
+            parse_int=_Literal,
+            parse_constant=_Literal,
+        )
+        if not isinstance(value, list):  # objects are lists of members here
+            return None
+        masked = dump(mask(value))
+    except (ValueError, RecursionError):
+        return None
+    return masked.encode("utf-8") if found else data

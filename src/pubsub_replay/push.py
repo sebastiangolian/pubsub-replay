@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from http.client import HTTPException
@@ -86,6 +87,14 @@ _TRANSPORT_HEADERS = {
     "transfer-encoding",
     "upgrade",
 }
+
+
+def merge_headers(*groups: Mapping[str, str]) -> dict[str, str]:
+    """Join headers, whose names ignore case; a later group wins."""
+    merged: dict[str, tuple[str, str]] = {}
+    for group in groups:
+        merged |= {name.lower(): (name, value) for name, value in group.items()}
+    return dict(merged.values())
 
 
 def payload_content_type(event: Event) -> str:
@@ -175,8 +184,10 @@ class PushSender:
         else:
             body = event.data
             headers["Content-Type"] = payload_content_type(event)
-            headers |= unwrapped_headers(event, self.subscription)
-        request = urllib.request.Request(self.url, data=body, method="POST", headers=headers | self.headers)
+            headers = merge_headers(headers, unwrapped_headers(event, self.subscription))
+        request = urllib.request.Request(
+            self.url, data=body, method="POST", headers=merge_headers(headers, self.headers)
+        )
         try:
             with self._opener.open(request, timeout=self.ack_deadline) as response:
                 status = response.status

@@ -159,3 +159,16 @@ def test_a_redirect_of_the_app_is_a_nack():
 
     assert (delivery.acked, delivery.status) == (False, 307)
     assert consumer.bodies == []
+
+
+@both_clients
+def test_a_header_replaces_the_one_with_the_same_name(make_client):
+    consumer = Consumer()
+    event = Event(b"<a/>", {"content-type": "text/xml"})
+
+    replay_events([event], make_client(consumer), "/push", wrapped=False)
+    replay_events(
+        [event], make_client(consumer), "/push", wrapped=False, headers={"CONTENT-TYPE": "text/plain"}
+    )
+
+    assert [headers["content-type"] for headers in consumer.headers] == ["text/xml", "text/plain"]

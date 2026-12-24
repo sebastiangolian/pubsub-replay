@@ -15,6 +15,13 @@ from .edit import parse_assignment
 from .push import parse_header
 
 
+def filled(text: str) -> str:
+    """Refuse an empty value, which usually comes from an unset shell variable."""
+    if not text.strip():
+        raise argparse.ArgumentTypeError("must not be empty")
+    return text
+
+
 def positive_int(text: str) -> int:
     value = int(text)
     if value < 1:
@@ -77,17 +84,21 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     topics = subparsers.add_parser("topics", help="list the project's topics with their subscriptions")
-    topics.add_argument("--project", help="GCP project id (default: $GOOGLE_CLOUD_PROJECT)")
+    topics.add_argument("--project", type=filled, help="GCP project id (default: $GOOGLE_CLOUD_PROJECT)")
     topics.add_argument("--match", metavar="TEXT", help="only topics whose name contains TEXT")
-    topics.add_argument("--emulator", metavar="HOST:PORT", help="use the Pub/Sub emulator at this address")
+    topics.add_argument(
+        "--emulator", type=filled, metavar="HOST:PORT", help="use the Pub/Sub emulator at this address"
+    )
     topics.set_defaults(func=commands.topics)
 
     tap = subparsers.add_parser(
         "tap",
         help="record a topic through a temporary subscription, without taking messages from its consumers",
     )
-    tap.add_argument("topic", nargs="?", help="topic name or full path; omit to pick from a list")
-    tap.add_argument("--project", help="GCP project id (default: $GOOGLE_CLOUD_PROJECT)")
+    tap.add_argument(
+        "topic", nargs="?", type=filled, help="topic name or full path; omit to pick from a list"
+    )
+    tap.add_argument("--project", type=filled, help="GCP project id (default: $GOOGLE_CLOUD_PROJECT)")
     tap.add_argument(
         "--match", metavar="TEXT", help="when picking, only list topics whose name contains TEXT"
     )
@@ -112,26 +123,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="stop after N seconds without messages (default: Ctrl+C)",
     )
     tap.add_argument(
-        "--redact", action="append", metavar="KEY", help="mask this attribute/JSON key (repeatable)"
+        "--redact",
+        action="append",
+        metavar="KEY",
+        help="mask this key in attributes and payloads, however it is spelled (repeatable)",
     )
     tap.add_argument("--raw", action="store_true", help="store payloads as base64, byte for byte")
-    tap.add_argument("--emulator", metavar="HOST:PORT", help="use the Pub/Sub emulator at this address")
     tap.add_argument(
-        "--region", help="use this region's endpoint (default: the one the topic's storage policy enforces)"
+        "--emulator", type=filled, metavar="HOST:PORT", help="use the Pub/Sub emulator at this address"
+    )
+    tap.add_argument(
+        "--region",
+        type=filled,
+        help="use this region's endpoint (default: the one the topic's storage policy enforces)",
     )
     tap.set_defaults(func=commands.tap)
 
     cleanup = subparsers.add_parser(
         "cleanup", help="delete subscriptions that tap left behind, e.g. after it was killed"
     )
-    cleanup.add_argument("--project", help="GCP project id (default: $GOOGLE_CLOUD_PROJECT)")
+    cleanup.add_argument("--project", type=filled, help="GCP project id (default: $GOOGLE_CLOUD_PROJECT)")
     cleanup.add_argument("--yes", action="store_true", help="delete without asking")
-    cleanup.add_argument("--emulator", metavar="HOST:PORT", help="use the Pub/Sub emulator at this address")
+    cleanup.add_argument(
+        "--emulator", type=filled, metavar="HOST:PORT", help="use the Pub/Sub emulator at this address"
+    )
     cleanup.set_defaults(func=commands.cleanup)
 
     record = subparsers.add_parser("record", help="pull messages from a subscription into a JSONL file")
-    record.add_argument("subscription", help="subscription name or full path")
-    record.add_argument("--project", help="GCP project id (default: $GOOGLE_CLOUD_PROJECT)")
+    record.add_argument("subscription", type=filled, help="subscription name or full path")
+    record.add_argument("--project", type=filled, help="GCP project id (default: $GOOGLE_CLOUD_PROJECT)")
     record.add_argument("-o", "--out", type=Path, required=True, help="recording file to write")
     _add_existing_file_options(record)
     record.add_argument("--max", type=positive_int, default=100, help="stop after N messages (default: 100)")
@@ -142,12 +162,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--idle-timeout", type=seconds, default=5.0, help="stop after N seconds with no messages"
     )
     record.add_argument(
-        "--redact", action="append", metavar="KEY", help="mask this attribute/JSON key (repeatable)"
+        "--redact",
+        action="append",
+        metavar="KEY",
+        help="mask this key in attributes and payloads, however it is spelled (repeatable)",
     )
     record.add_argument("--raw", action="store_true", help="store payloads as base64, byte for byte")
-    record.add_argument("--emulator", metavar="HOST:PORT", help="use the Pub/Sub emulator at this address")
     record.add_argument(
-        "--region", help="use this region's endpoint (default: the one the topic's storage policy enforces)"
+        "--emulator", type=filled, metavar="HOST:PORT", help="use the Pub/Sub emulator at this address"
+    )
+    record.add_argument(
+        "--region",
+        type=filled,
+        help="use this region's endpoint (default: the one the topic's storage policy enforces)",
     )
     record.set_defaults(func=commands.record)
 
@@ -155,18 +182,22 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("file", type=Path)
     show.add_argument("--width", type=positive_int, default=100, help="payload preview width")
     show.add_argument("--full", action="store_true", help="print whole payloads, JSON indented")
-    show.add_argument("--select", metavar="0,2-4,7-", help="show only these messages")
+    show.add_argument("--select", type=filled, metavar="0,2-4,7-", help="show only these messages")
     show.set_defaults(func=commands.show)
 
     replay = subparsers.add_parser("replay", help="send a recording to a topic or a push endpoint")
     replay.add_argument("file", type=Path)
     target = replay.add_mutually_exclusive_group(required=True)
-    target.add_argument("--topic", help="publish to this topic (name or full path)")
-    target.add_argument("--push", metavar="URL", help="POST push envelopes to this endpoint")
-    replay.add_argument("--project", help="GCP project id for --topic (default: $GOOGLE_CLOUD_PROJECT)")
-    replay.add_argument("--subscription", metavar="NAME", help="subscription name in push envelopes")
+    target.add_argument("--topic", type=filled, help="publish to this topic (name or full path)")
+    target.add_argument("--push", type=filled, metavar="URL", help="POST push envelopes to this endpoint")
     replay.add_argument(
-        "--select", metavar="0,2-4,7-", help="replay only these messages (numbered as in `show`)"
+        "--project", type=filled, help="GCP project id for --topic (default: $GOOGLE_CLOUD_PROJECT)"
+    )
+    replay.add_argument(
+        "--subscription", type=filled, metavar="NAME", help="subscription name in push envelopes"
+    )
+    replay.add_argument(
+        "--select", type=filled, metavar="0,2-4,7-", help="replay only these messages (numbered as in `show`)"
     )
     replay.add_argument(
         "--set",
@@ -226,9 +257,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="record the messages that were not acked in this file",
     )
     replay.add_argument("--dry-run", action="store_true", help="print what would be sent")
-    replay.add_argument("--emulator", metavar="HOST:PORT", help="use the Pub/Sub emulator at this address")
     replay.add_argument(
-        "--region", help="use this region's endpoint (default: the one the topic's storage policy enforces)"
+        "--emulator", type=filled, metavar="HOST:PORT", help="use the Pub/Sub emulator at this address"
+    )
+    replay.add_argument(
+        "--region",
+        type=filled,
+        help="use this region's endpoint (default: the one the topic's storage policy enforces)",
     )
     replay.set_defaults(func=commands.replay)
     return parser

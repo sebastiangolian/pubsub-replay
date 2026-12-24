@@ -319,3 +319,22 @@ def test_delete_goes_on_past_a_subscription_that_is_gone(subscriber):
     pubsub.delete_subscriptions(["a", "gone", "b"])
 
     assert subscriber.calls == [("delete", "a"), ("delete", "gone"), ("delete", "b")]
+
+
+def test_connect_refuses_an_empty_emulator_address(no_emulator, monkeypatch):
+    monkeypatch.setattr(connection, "_check_credentials", lambda: pytest.fail("went on to Google Cloud"))
+
+    with pytest.raises(ConnectionError, match="address is empty"):
+        connection.connect("")
+
+
+@pytest.mark.parametrize(
+    ("topic", "expected"), [("projects/p/topics/t", "projects/p/topics/t"), ("_deleted-topic_", None)]
+)
+def test_subscription_topic_of_a_deleted_topic(monkeypatch, topic, expected):
+    client = SimpleNamespace(
+        get_subscription=lambda request: SimpleNamespace(topic=topic), close=lambda: None
+    )
+    monkeypatch.setattr(pubsub_v1, "SubscriberClient", lambda **options: client)
+
+    assert connection.subscription_topic("projects/p/subscriptions/s") == expected

@@ -555,3 +555,40 @@ def test_a_short_maximum_backoff_needs_no_minimum(tmp_path, push_endpoint):
     assert (
         main(["replay", file, "--push", push_endpoint.url, "--attempts", "2", "--max-backoff", "0.01"]) == 0
     )
+
+
+@pytest.mark.parametrize("option", ["--emulator", "--push", "--topic", "--select", "--region", "--project"])
+def test_an_empty_option_is_refused(option, capsys):
+    target = [] if option in ("--push", "--topic") else ["--topic", "projects/p/topics/t"]
+
+    with pytest.raises(SystemExit):
+        main(["replay", "events.jsonl", *target, option, ""])
+
+    assert f"{option}: must not be empty" in capsys.readouterr().err
+
+
+def test_match_looks_at_the_name_and_not_at_the_project(monkeypatch, capsys):
+    topics = [
+        pubsub.TopicInfo("projects/my-dev/topics/orders"),
+        pubsub.TopicInfo("projects/my-dev/topics/dev-users"),
+    ]
+    monkeypatch.setattr(connection, "connect", lambda emulator: None)
+    monkeypatch.setattr(pubsub, "list_topics", lambda project: topics)
+
+    assert main(["topics", "--project", "my-dev", "--match", "DEV"]) == 0
+
+    out = capsys.readouterr().out
+    assert "dev-users" in out and "orders" not in out
+
+
+def test_dead_letters_keep_the_exact_bytes(tmp_path, push_endpoint):
+    push_endpoint.status = 500
+    payload = b'{"b": 1.10}'
+    file = write(
+        tmp_path / "events.jsonl", {"encoding": "base64", "data": base64.b64encode(payload).decode()}
+    )
+    dead = tmp_path / "dead.jsonl"
+
+    main(["replay", file, "--push", push_endpoint.url, "--dead-letter", str(dead)])
+
+    assert read_recording(dead)[0].data == payload
