@@ -17,13 +17,13 @@ class Keys(frozenset[str]):
     """
 
     def __new__(cls, names: Iterable[str]) -> Keys:
-        return super().__new__(cls, (_plain(name) for name in names))
+        return super().__new__(cls, (plain_name(name) for name in names))
 
     def __contains__(self, name: object) -> bool:
-        return isinstance(name, str) and super().__contains__(_plain(name))
+        return isinstance(name, str) and super().__contains__(plain_name(name))
 
 
-def _plain(name: str) -> str:
+def plain_name(name: str) -> str:
     return name.replace("_", "").replace("-", "").casefold()
 
 

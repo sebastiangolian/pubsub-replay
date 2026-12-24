@@ -17,7 +17,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Protocol
 
-from .redaction import REDACTED, Keys, redact_text
+from .redaction import REDACTED, Keys, plain_name, redact_text
 
 
 class Codec(Protocol):
@@ -45,6 +45,38 @@ class Schema:
             raise ValueError(
                 f"{e.name} is missing: install pubsub-replay with the 'schemas' extra (see the README)"
             ) from None
+
+
+def redact_schema_json(codec: Codec, data: bytes, keys: Keys) -> bytes:
+    """Mask ``keys`` in the JSON form of a message so that the result still fits the schema.
+
+    What is not masked stays as it was written: names, enum numbers, 64-bit integers as strings or not.
+    """
+    written = json.loads(data)
+    packed = codec.encode(written)
+    masked = _merge(written, codec.decode(packed), codec.decode(codec.redact(packed, keys)), keys)
+    codec.encode(masked)  # raises if it does not fit after all
+    return json.dumps(masked).encode()
+
+
+def _merge(written: Any, before: Any, after: Any, keys: Keys) -> Any:
+    """Apply to ``written`` what changed from ``before`` to ``after``: the same message in our spelling."""
+    if before == after:
+        return written
+    if isinstance(written, dict) and isinstance(before, dict) and isinstance(after, dict):
+        names = {plain_name(name): name for name in before}
+        merged = {}
+        for key, value in written.items():
+            name = key if key in before else names.get(plain_name(key))
+            if name in after:
+                merged[key] = _merge(value, before[name], after[name], keys)
+            elif name is None and key not in keys:  # a default value, left out of ``before``
+                merged[key] = value
+        return merged
+    if isinstance(written, list) and isinstance(before, list) and isinstance(after, list):
+        if len(written) == len(before) == len(after):
+            return [_merge(*items, keys) for items in zip(written, before, after, strict=True)]
+    return after
 
 
 class ProtobufCodec:

@@ -6,7 +6,7 @@ import pytest
 from google.api_core.exceptions import PermissionDenied
 
 from pubsub_replay import schemas
-from pubsub_replay.pubsub import with_schemas
+from pubsub_replay.pubsub import SchemaLookup, with_schemas
 from pubsub_replay.recording import Event, read_recording, redact_event, write_recording
 from pubsub_replay.schemas import REDACTED, Schema
 
@@ -229,7 +229,7 @@ def test_with_schemas_fetches_each_schema_once_and_only_for_binary_messages():
     json_encoded = Event(b"{}", {"googclient_schemaencoding": "JSON", "googclient_schemaname": "s"})
     events = [Event(b"plain"), json_encoded, binary(b"\x0a\x02u1"), binary(b"")]
 
-    result = list(with_schemas(events, fetch=fetch))
+    result = list(with_schemas(events, SchemaLookup(fetch)))
 
     assert [event.schema for event in result] == [None, None, PROTO, PROTO]
     assert [event.data for event in result] == [event.data for event in events]
@@ -243,7 +243,7 @@ def test_with_schemas_keeps_a_message_the_schema_does_not_fully_describe():
     result = list(
         with_schemas(
             [binary(unknown_field), binary(b"\xff", message_id="2")],
-            fetch=lambda name: PROTO,
+            SchemaLookup(lambda name: PROTO),
             warn=warnings.append,
         )
     )
@@ -259,7 +259,7 @@ def test_with_schemas_goes_on_without_access_to_the_schema():
     def fetch(name):
         raise PermissionDenied("pubsub.schemas.get")
 
-    result = list(with_schemas([binary(b"a"), binary(b"b")], fetch=fetch, warn=warnings.append))
+    result = list(with_schemas([binary(b"a"), binary(b"b")], SchemaLookup(fetch, warnings.append)))
 
     assert [event.schema for event in result] == [None, None]
     [warning] = warnings
@@ -387,3 +387,93 @@ def test_redact_does_not_miss_what_is_packed_in_an_any():
 
     assert redact_event(event, {"email"}) == Event(REDACTED.encode())
     assert redact_event(event, {"phone"}) == event
+
+
+def json_encoded(value, schema=PROTO):
+    attributes = {"googclient_schemaencoding": "JSON", "googclient_schemaname": schema.name}
+    return Event(json.dumps(value).encode(), attributes)
+
+
+def redacted_json(value, keys, schema):
+    event = redact_event(json_encoded(value, schema), keys, json_schema=lambda event: schema)
+    assert event.schema is None  # it is JSON already, so it is recorded as such
+    schema.codec.encode(json.loads(event.data))  # raises if the topic would not accept it
+    return json.loads(event.data)
+
+
+def test_redacted_json_still_fits_a_protobuf_schema_and_keeps_its_spelling():
+    message = {
+        "userId": "u1",
+        "count": 5,
+        "kind": 1,
+        "profile": {"email": "a@b.pl", "age": 30},
+        "others": [{"email": "c@d.pl"}, {"age": 5}],
+        "labels": {"count": "x", "plan": "pro"},
+        "token": "",
+    }
+
+    assert redacted_json(message, {"age", "email", "token"}, PROTO) == {
+        "userId": "u1",
+        "count": 5,
+        "kind": 1,
+        "profile": {"email": REDACTED},
+        "others": [{"email": REDACTED}, {}],
+        "labels": {"count": "x", "plan": "pro"},
+    }
+    assert redacted_json(message, {"count", "user_id"}, PROTO) == {
+        **{key: value for key, value in message.items() if key != "count"},
+        "userId": REDACTED,
+        "labels": {"count": REDACTED, "plan": "pro"},
+    }
+
+
+def test_redacted_json_still_fits_an_avro_schema():
+    definition = {
+        "type": "record",
+        "name": "M",
+        "fields": [
+            {"name": "email", "type": ["null", "string"]},
+            {"name": "age", "type": "long"},
+            {"name": "note", "type": "string"},
+        ],
+    }
+    schema = Schema("s", "avro", json.dumps(definition))
+    message = {"email": {"string": "a@b.pl"}, "age": 30, "note": "hi"}
+
+    assert redacted_json(message, {"email", "age"}, schema) == {
+        "email": {"string": REDACTED},
+        "age": 0,
+        "note": "hi",
+    }
+
+
+def test_json_that_does_not_fit_its_schema_is_masked_all_the_same():
+    event = json_encoded({"unknown": 1, "count": 5})
+
+    redacted = redact_event(event, {"count"}, json_schema=lambda event: PROTO)
+
+    assert json.loads(redacted.data) == {"unknown": 1, "count": REDACTED}
+
+
+def test_the_schema_of_json_is_not_fetched_when_nothing_is_masked():
+    asked = []
+
+    redact_event(json_encoded({"count": 5}), {"email"}, json_schema=asked.append)
+
+    assert asked == []
+
+
+def test_json_is_masked_with_a_warning_when_its_schema_cannot_be_read():
+    def fetch(name):
+        raise PermissionDenied("no pubsub.schemas.get")
+
+    warnings = []
+    lookup = SchemaLookup(fetch, warnings.append)
+
+    events = [
+        redact_event(json_encoded({"count": n}), {"count"}, json_schema=lookup.for_json) for n in (1, 2)
+    ]
+
+    assert [json.loads(event.data) for event in events] == [{"count": REDACTED}] * 2
+    [warning] = warnings
+    assert "the topic may not accept them back" in warning

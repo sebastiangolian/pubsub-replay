@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .redaction import REDACTED, Keys, redact_json, redact_text
-from .schemas import CODECS, Schema
+from .schemas import CODECS, Schema, redact_schema_json
 
 
 @dataclass
@@ -283,11 +283,17 @@ def _naming_the_line(path: Path, line_no: int) -> Iterator[None]:
         raise ValueError(f"{path}:{line_no}: {e}") from e
 
 
-def redact_event(event: Event, keys: set[str], unread: Callable[[Event], None] = lambda event: None) -> Event:
+def redact_event(
+    event: Event,
+    keys: set[str],
+    unread: Callable[[Event], None] = lambda event: None,
+    json_schema: Callable[[Event], Schema | None] = lambda event: None,
+) -> Event:
     """Mask ``keys`` in the attributes and in the payload, if it is JSON or has a schema.
 
     ``unread`` is told about an event whose payload is neither and so was not looked into. A payload with a
-    schema that has no masked form is replaced as a whole.
+    schema that has no masked form is replaced as a whole. ``json_schema`` finds the schema of a JSON event,
+    so that a masked value is one the topic accepts; it is asked only when there is something to mask.
     """
     if not keys:
         return event
@@ -307,6 +313,11 @@ def redact_event(event: Event, keys: set[str], unread: Callable[[Event], None] =
         if event.data:
             unread(event)
         return event
+    if redacted != event.data and (schema := json_schema(event)):
+        try:
+            redacted = redact_schema_json(schema.codec, event.data, names)
+        except Exception:  # it does not fit the schema, so mask it as any other JSON
+            pass
     return replace(event, data=redacted)
 
 
