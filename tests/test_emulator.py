@@ -1,6 +1,6 @@
 """End-to-end round trip against a real Pub/Sub emulator; skipped unless PUBSUB_EMULATOR_HOST is set.
 
-Start one with `make emulator` (Docker) and run `make test-emulator`.
+`make test-emulator` starts one in Docker and runs them.
 """
 
 import json
