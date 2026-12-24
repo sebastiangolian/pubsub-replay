@@ -46,7 +46,7 @@ def encode_payload(data: bytes, *, raw: bool = False) -> tuple[str, Any]:
             pass
         else:
             try:
-                value = _load_exact(text)
+                value = load_exact(text)
             except (ValueError, RecursionError):
                 value = None
             # Only objects and arrays: a bare scalar like " 1e2 " would not survive the round trip.
@@ -56,7 +56,7 @@ def encode_payload(data: bytes, *, raw: bool = False) -> tuple[str, Any]:
     return "base64", base64.b64encode(data).decode("ascii")
 
 
-def _load_exact(text: str) -> Any:
+def load_exact(text: str) -> Any:
     """Parse JSON, but refuse what Python cannot hold without changing the value.
 
     That is numbers beyond float precision, NaN and Infinity, repeated keys and unpaired surrogates.
@@ -87,7 +87,12 @@ def _load_exact(text: str) -> Any:
 
 def decode_payload(encoding: str, value: Any) -> bytes:
     if encoding == "json":
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        try:
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
+                "utf-8"
+            )
+        except UnicodeEncodeError:
+            raise ValueError('"data" has an unpaired surrogate') from None
     if not isinstance(value, str):
         raise ValueError(f'"data" must be a string when "encoding" is "{encoding}"')
     if encoding == "text":

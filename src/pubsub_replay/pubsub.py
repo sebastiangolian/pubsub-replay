@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from .connection import client_options
 from .recording import Event
@@ -152,7 +152,8 @@ def _check_retention(topic: str, since: datetime) -> None:
             f"{short_name(topic)} does not retain messages, so --since has nothing to bring back"
             " (see message retention in the topic's settings)"
         )
-    if datetime.now(UTC) - since > retention:
+    # Some seconds have passed since the user asked for e.g. 1d of a topic that retains one day.
+    if datetime.now(UTC) - since > retention + timedelta(minutes=1):
         raise ValueError(f"{short_name(topic)} retains messages only for {retention}; choose a later --since")
 
 
@@ -180,11 +181,13 @@ def _started(label: str) -> datetime | None:
 
 
 def delete_subscriptions(names: list[str]) -> None:
+    from google.api_core import exceptions
     from google.cloud import pubsub_v1
 
     with pubsub_v1.SubscriberClient(client_options=client_options()) as subscriber:
         for name in names:
-            subscriber.delete_subscription(request={"subscription": name})
+            with suppress(exceptions.NotFound):  # a tap that ended in the meantime
+                subscriber.delete_subscription(request={"subscription": name})
 
 
 def pull_events(
@@ -213,8 +216,9 @@ def pull_events(
     outage = (
         exceptions.ServiceUnavailable,
         exceptions.InternalServerError,
-        exceptions.Aborted,
         exceptions.Unknown,
+        exceptions.Aborted,
+        exceptions.RetryError,
     )
 
     subscriber = pubsub_v1.SubscriberClient(client_options=client_options())
@@ -227,7 +231,9 @@ def pull_events(
         return idle_timeout is not None and time.monotonic() - last_message_at >= idle_timeout
 
     try:
-        while len(seen) < max_messages and not idle():
+        first = True
+        while len(seen) < max_messages and (first or not idle()):
+            first = False
             try:
                 response = subscriber.pull(
                     request={
@@ -281,7 +287,9 @@ def pull_events(
             if not ack:
                 held += ack_ids
             elif ack_ids:
-                with suppress(*outage):  # then they come again, and are acked as already seen
+                with suppress(
+                    exceptions.DeadlineExceeded, *outage
+                ):  # then they come again, and are acked as already seen
                     subscriber.acknowledge(
                         request={"subscription": subscription, "ack_ids": ack_ids}, timeout=10
                     )

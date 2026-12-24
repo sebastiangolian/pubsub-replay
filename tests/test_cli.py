@@ -1,6 +1,7 @@
 import argparse
 import base64
 import json
+import signal
 import socket
 import subprocess
 import sys
@@ -512,3 +513,45 @@ def test_show_does_not_pass_control_characters_to_the_terminal(tmp_path, capsys,
     out = capsys.readouterr().out
     assert not {"\x1b", "\x07", "\u202e"} & set(out)
     assert "\\x1b]0;title\\x07\\u202e" in out
+
+
+def test_dead_letters_keep_different_messages_with_one_id(tmp_path, push_endpoint):
+    push_endpoint.status = 500
+    file = write(tmp_path / "events.jsonl", *[{"message_id": "same", "data": str(i)} for i in range(3)])
+    dead = tmp_path / "dead.jsonl"
+
+    main(["replay", file, "--push", push_endpoint.url, "--duplicate", "2", "--dead-letter", str(dead)])
+
+    assert [e.data for e in read_recording(dead)] == [b"0", b"1", b"2"]
+
+
+def test_dead_letters_after_ctrl_c_hold_everything_not_acked(tmp_path, push_endpoint):
+    push_endpoint.statuses = [204]
+    push_endpoint.status = 500
+    file = write(tmp_path / "events.jsonl", *[{"data": str(i)} for i in range(3)])
+    dead = tmp_path / "dead.jsonl"
+    command = [sys.executable, "-u", "-m", "pubsub_replay", "replay", file, "--push", push_endpoint.url]
+    signal.signal(signal.SIGINT, signal.default_int_handler)  # see tap_process in test_emulator
+
+    process = subprocess.Popen(
+        [*command, "--attempts", "5", "--min-backoff", "60", "--dead-letter", str(dead)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    for _ in range(3):
+        process.stdout.readline()
+    process.send_signal(signal.SIGINT)
+    output, _ = process.communicate(timeout=20)
+
+    assert process.returncode == 130
+    assert "3 message(s): 1 acked, 0 not acked, 2 unfinished" in output
+    assert [e.data for e in read_recording(dead)] == [b"1", b"2"]
+
+
+def test_a_short_maximum_backoff_needs_no_minimum(tmp_path, push_endpoint):
+    push_endpoint.statuses = [500]
+    file = write(tmp_path / "events.jsonl", {"data": "a"})
+
+    assert (
+        main(["replay", file, "--push", push_endpoint.url, "--attempts", "2", "--max-backoff", "0.01"]) == 0
+    )

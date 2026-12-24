@@ -103,7 +103,8 @@ pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --sel
 
 `--dry-run` prints what would be sent. `--delay SEC` waits between messages, and `--seed N` repeats the same shuffle.
 `--set` changes a value in every message: `data.<path>` (list items by number), `attributes.<name>`, `ordering_key`,
-`message_id` or `publish_time`. See `pubsub-replay replay --help` for all options.
+`message_id` or `publish_time`. In `data` the value is read as JSON if possible (`7` is a number, `"7"` a string).
+See `pubsub-replay replay --help` for all options.
 
 ### Push delivery
 
@@ -122,7 +123,8 @@ are HTTP headers, as with payload unwrapping.
 - **Ordering keys.** Messages with the same key are delivered one at a time, so a failing one holds back those
   behind it until it is acked or given up.
 - **What is left.** The replay ends with a summary, and the exit code is 1 when a message was never acked.
-  `--dead-letter FILE` records those messages, so you can fix the consumer and replay just them.
+  `--dead-letter FILE` records those messages, so you can fix the consumer and replay just them. After Ctrl+C it also
+  gets the messages that were still waiting.
 - **Authentication.** Pass any header yourself, for example for a Cloud Run service that requires a token:
   `--header "Authorization: Bearer $(gcloud auth print-identity-token)"`.
 

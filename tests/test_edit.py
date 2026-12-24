@@ -16,7 +16,13 @@ EVENT = Event(b'{"user": {"id": 1}, "items": [{"n": 1}, {"n": 2}]}', {"event": "
         ('data.user.id="7"', ("data.user.id", "7")),
         ("data.name=Ann = Bob", ("data.name", "Ann = Bob")),
         ('data={"a": null}', ("data", {"a": None})),
+        ("data.x=Infinity", ("data.x", "Infinity")),
+        ("data.x=1e999", ("data.x", "1e999")),
+        # everything outside the payload is text, whatever it looks like
         ("attributes.a.b=", ("attributes.a.b", "")),
+        ("attributes.version=1.10", ("attributes.version", "1.10")),
+        ('attributes.json={"a":1}', ("attributes.json", '{"a":1}')),
+        ("ordering_key=1e3", ("ordering_key", "1e3")),
     ],
 )
 def test_parse_assignment(text, expected):
@@ -72,3 +78,8 @@ def test_set_a_value_in_a_payload_with_a_schema():
     assert schema.codec.decode(changed.data) == {"id": "a", "n": 5}
     with pytest.raises(ValueError, match="does not fit the schema"):
         set_value(event, "data.n", "many")
+
+
+def test_set_refuses_a_number_that_is_not_json():
+    with pytest.raises(ValueError):
+        set_value(EVENT, "data.user.id", float("inf"))

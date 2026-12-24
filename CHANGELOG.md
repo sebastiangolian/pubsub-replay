@@ -24,6 +24,7 @@
 
 ### Fixed
 
+- `cleanup` stopped at the first subscription that was already gone.
 - `--redact` left a value in the file when its JSON object had a repeated key, and altered long numbers.
 - When Pub/Sub stopped answering, `tap` and `record` went silent. They now say so and go on once it answers.
 - A tap that ended with an error did not say how much it had recorded.

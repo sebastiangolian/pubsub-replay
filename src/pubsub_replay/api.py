@@ -12,6 +12,7 @@ from .push import (
     ACK_STATUSES,
     DEFAULT_SUBSCRIPTION,
     PushSender,
+    payload_content_type,
     push_envelope,
     unwrapped_headers,
     with_message_id,
@@ -46,15 +47,20 @@ class ClientSender:
         self.number_attempts = number_attempts
         self.wrapped = wrapped
         # Raw bytes are ``content`` for httpx, which Starlette builds on, and ``data`` for Flask.
-        self._body = "content" if "content" in inspect.signature(client.post).parameters else "data"
+        parameters = inspect.signature(client.post).parameters
+        self._body = "content" if "content" in parameters else "data"
+        # Pub/Sub does not follow redirects, and Starlette's client does by default.
+        self._options = {"follow_redirects": False} if "follow_redirects" in parameters else {}
 
     def send(self, event: Event, attempt: int) -> Answer:
         if self.wrapped:
             envelope = push_envelope(event, self.subscription, attempt if self.number_attempts else None)
-            response = self.client.post(self.path, json=envelope, headers=self.headers)
+            response = self.client.post(self.path, json=envelope, headers=self.headers, **self._options)
         else:
-            headers = unwrapped_headers(event, self.subscription) | self.headers
-            response = self.client.post(self.path, headers=headers, **{self._body: event.data})
+            headers = {"Content-Type": payload_content_type(event)}
+            headers |= unwrapped_headers(event, self.subscription) | self.headers
+            options = {self._body: event.data, **self._options}
+            response = self.client.post(self.path, headers=headers, **options)
         return Answer(
             response.status_code in ACK_STATUSES, f"HTTP {response.status_code}", response.status_code
         )
@@ -63,7 +69,7 @@ class ClientSender:
 def replay_events(
     recording: str | Path | list[Event],
     target: str | HttpClient,
-    path: str = "/",
+    path: str = "",
     *,
     select: str | None = None,
     set: Mapping[str, Any] | None = None,
@@ -81,9 +87,9 @@ def replay_events(
 ) -> list[Delivery]:
     """Deliver a recording to a push endpoint and return the last delivery of each message, in order.
 
-    ``target`` is a URL, or the test client of a FastAPI, Starlette or Flask app together with the ``path`` of
-    the endpoint. The other options are those of ``pubsub-replay replay``, except that a retry does not wait
-    unless ``min_backoff`` says so, and ``ack_deadline`` applies only to a URL.
+    ``target`` is a URL or the test client of a FastAPI, Starlette or Flask app, and ``path`` that of the
+    endpoint; for a URL it may be a part of it. The other options are those of ``pubsub-replay replay``,
+    except that a retry does not wait unless ``min_backoff`` says so, and ``ack_deadline`` applies only to a URL.
 
         assert all(delivery.acked for delivery in replay_events("events.jsonl", client, "/push", duplicate=2))
     """
@@ -97,10 +103,11 @@ def replay_events(
     }
     sender: Sender
     if isinstance(target, str):
-        sender = PushSender(target, ack_deadline=ack_deadline, **common)
+        url = f"{target.rstrip('/')}/{path.lstrip('/')}" if path else target
+        sender = PushSender(url, ack_deadline=ack_deadline, **common)
         sender.check()
     else:
-        sender = ClientSender(target, path, **common)
+        sender = ClientSender(target, path or "/", **common)
     retry = RetryPolicy(attempts, min_backoff, max(min_backoff, max_backoff))
     return deliver(plan, sender, retry=retry, concurrency=concurrency)
 

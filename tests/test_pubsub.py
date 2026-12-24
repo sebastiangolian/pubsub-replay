@@ -235,6 +235,17 @@ class FakeSubscriber:
     def modify_ack_deadline(self, request, retry, timeout):
         self.calls.append(("release", request["ack_ids"]))
 
+    def delete_subscription(self, request):
+        self.calls.append(("delete", request["subscription"]))
+        if request["subscription"] == "gone":
+            raise exceptions.NotFound("no subscription")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
     def close(self):
         self.calls.append(("close",))
 
@@ -247,12 +258,11 @@ def subscriber(monkeypatch):
     return FakeSubscriber
 
 
-def pull(*, max_messages=2, ack=True, **options):
-    return list(
-        pubsub.pull_events(
-            "projects/p/subscriptions/s", max_messages=max_messages, ack=ack, idle_timeout=None, **options
-        )
+def pull(*, max_messages=2, ack=True, idle_timeout=None, **options):
+    events = pubsub.pull_events(
+        "projects/p/subscriptions/s", max_messages=max_messages, ack=ack, idle_timeout=idle_timeout, **options
     )
+    return list(events)
 
 
 def test_pull_goes_on_after_an_outage_and_says_so_once(subscriber):
@@ -269,9 +279,10 @@ def test_pull_goes_on_after_an_outage_and_says_so_once(subscriber):
     ]
 
 
-def test_pull_records_a_message_once_when_its_ack_was_lost(subscriber):
+@pytest.mark.parametrize("error", [exceptions.ServiceUnavailable, exceptions.DeadlineExceeded])
+def test_pull_records_a_message_once_when_its_ack_was_lost(subscriber, error):
     subscriber.answers = [[b"1"], [b"1", b"2"]]
-    subscriber.ack_error = exceptions.ServiceUnavailable("gone")
+    subscriber.ack_error = error("gone")
 
     assert [event.data for event in pull()] == [b"1", b"2"]
     assert subscriber.calls == [("ack", ["ack-1"]), ("ack", ["ack-1", "ack-2"]), ("close",)]
@@ -296,3 +307,15 @@ def test_pull_fails_when_the_subscription_is_gone(subscriber):
 
     with pytest.raises(exceptions.NotFound):
         pull()
+
+
+def test_pull_without_idle_time_takes_what_is_there(subscriber):
+    subscriber.answers = [[b"1", b"2"]]
+
+    assert [event.data for event in pull(max_messages=5, idle_timeout=0)] == [b"1", b"2"]
+
+
+def test_delete_goes_on_past_a_subscription_that_is_gone(subscriber):
+    pubsub.delete_subscriptions(["a", "gone", "b"])
+
+    assert subscriber.calls == [("delete", "a"), ("delete", "gone"), ("delete", "b")]
