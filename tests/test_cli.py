@@ -12,7 +12,7 @@ import pytest
 from pubsub_replay import connection, publish, pubsub
 from pubsub_replay.cli import main, moment
 from pubsub_replay.commands import _path, _use_region, cleanup
-from pubsub_replay.recording import Event, read_recording
+from pubsub_replay.recording import Event, read_recording, write_recording
 from pubsub_replay.redaction import REDACTED
 from pubsub_replay.schemas import Schema
 
@@ -612,3 +612,18 @@ def test_an_empty_key_to_redact_is_an_error(tmp_path, keys, capsys):
         main(["record", "s", "--project", "p", "-o", str(tmp_path / "x"), "--redact", keys])
 
     assert "must not be empty" in capsys.readouterr().err
+
+
+def test_show_and_replay_pick_messages_by_a_value(tmp_path, capsys):
+    path = tmp_path / "events.jsonl"
+    write_recording(
+        path, [Event(b'{"n": %d}' % (i % 3), {"event": "ab"[i % 2]}, "", str(i)) for i in range(6)]
+    )
+    where = ["--where", "attributes.event=b", "--where", "data.n=0"]
+
+    assert main(["show", str(path), *where]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("[3] ") and out.endswith("1 of 6 message(s)\n")
+
+    assert main(["replay", str(path), "--push", "http://x", "--dry-run", *where, "--set", "data.n=9"]) == 0
+    assert capsys.readouterr().out == '[1/1] 3: would send {"n": 9}\n'

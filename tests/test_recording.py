@@ -7,10 +7,10 @@ from pubsub_replay.recording import (
     Event,
     check_output,
     encode_payload,
-    iter_selected,
     preview,
     read_recording,
     redact_event,
+    selected_indexes,
     write_recording,
 )
 
@@ -110,13 +110,13 @@ def test_redact_leaves_non_json_payloads_untouched():
 def test_selection_picks_indexes_and_ranges():
     events = [Event(str(i).encode()) for i in range(6)]
 
-    assert [e.data for e in iter_selected(events, "0, 2-4")] == [b"0", b"2", b"3", b"4"]
-    assert len(list(iter_selected(events, None))) == 6
+    assert list(selected_indexes(events, "0, 2-4")) == [0, 2, 3, 4]
+    assert len(list(selected_indexes(events, None))) == 6
 
 
 def test_selection_out_of_range_fails():
     with pytest.raises(IndexError, match="message 1 does not exist"):
-        list(iter_selected([Event(b"a")], "1"))
+        list(selected_indexes([Event(b"a")], "1"))
 
 
 @pytest.mark.parametrize(
@@ -294,7 +294,7 @@ def test_redact_misses_nothing_and_changes_nothing_else(data, expected):
 def test_selection_can_run_to_the_end():
     events = [Event(str(i).encode()) for i in range(5)]
 
-    assert [e.data for e in iter_selected(events, "0,3-")] == [b"0", b"3", b"4"]
+    assert list(selected_indexes(events, "0,3-")) == [0, 3, 4]
 
 
 @pytest.mark.parametrize(
@@ -302,7 +302,7 @@ def test_selection_can_run_to_the_end():
 )
 def test_a_selection_that_makes_no_sense_fails(selection, error):
     with pytest.raises(ValueError, match=error):
-        list(iter_selected([Event(b"a")] * 3, selection))
+        list(selected_indexes([Event(b"a")] * 3, selection))
 
 
 def test_an_event_is_reported_only_once_it_is_in_the_file(tmp_path):

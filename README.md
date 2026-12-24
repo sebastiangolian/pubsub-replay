@@ -82,6 +82,7 @@ Then look at what you have, and edit the file in any editor:
 ```bash
 pubsub-replay show events.jsonl
 pubsub-replay show events.jsonl --select 3 --full
+pubsub-replay show events.jsonl --where attributes.event=course.created
 ```
 
 ## Replay
@@ -101,7 +102,8 @@ pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --sel
     --set data.course_id=c-1 --set message_id=
 ```
 
-`--dry-run` prints what would be sent. `--delay SEC` waits between messages, and `--seed N` repeats the same shuffle.
+`--select` picks messages by the numbers that `show` prints, `--where PATH=VALUE` by a value in them, with the paths of
+`--set`. Several `--where` have to match all. `--dry-run` prints what would be sent. `--delay SEC` waits between messages, and `--seed N` repeats the same shuffle.
 `--set` changes a value in every message: `data.<path>` (list items by number), `attributes.<name>`, `ordering_key`,
 `message_id` or `publish_time`. In `data` the value is read as JSON if possible (`7` is a number, `"7"` a string).
 See `pubsub-replay replay --help` for all options.
@@ -144,7 +146,7 @@ def test_duplicates_enroll_once(replay_events):
     assert enrollments.count() == 1
 ```
 
-The options are those of the command: `select`, `set={"data.course_id": "c-1"}`, `duplicate`, `shuffle`, `seed`,
+The options are those of the command: `select`, `where={"attributes.event": "enrolled"}`, `set={"data.course_id": "c-1"}`, `duplicate`, `shuffle`, `seed`,
 `concurrency`, `attempts`, `headers`, `wrapped=False` and so on. Each delivery has the `event`, `acked`, the HTTP
 `status` and the number of the last `attempt`. Outside pytest, use `from pubsub_replay import replay_events`; it
 also takes a list of `Event` objects instead of a file.

@@ -17,6 +17,7 @@ from textwrap import indent
 
 from . import connection, publish, pubsub
 from .api import prepare
+from .edit import matching_indexes
 from .push import DEFAULT_SUBSCRIPTION, PushSender
 from .recording import (
     Event,
@@ -26,7 +27,6 @@ from .recording import (
     printable,
     read_recording,
     redact_event,
-    selected_indexes,
     write_recording,
 )
 from .redaction import Keys
@@ -265,7 +265,7 @@ def record(args: argparse.Namespace) -> int:
 
 def show(args: argparse.Namespace) -> int:
     events = read_recording(args.file)
-    indexes = list(selected_indexes(events, args.select))
+    indexes = matching_indexes(events, args.select, dict(args.where or []))
     for i in indexes:
         event = events[i]
         id_ = f" id={printable(event.message_id)}" if event.message_id else ""
@@ -292,6 +292,7 @@ def replay(args: argparse.Namespace) -> int:
     plan = prepare(
         read_recording(args.file),
         select=args.select,
+        where=dict(args.where or []),
         set=dict(args.set or []),
         duplicate=args.duplicate,
         shuffle=args.shuffle,

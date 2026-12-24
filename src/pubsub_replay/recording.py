@@ -348,13 +348,8 @@ def preview(event: Event, width: int = 60) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
-def iter_selected(events: list[Event], selection: str | None) -> Iterator[Event]:
-    """Yield events picked by a selection like ``"0,2-4,7-"`` (0-based, inclusive ranges)."""
-    for i in selected_indexes(events, selection):
-        yield events[i]
-
-
 def selected_indexes(events: list[Event], selection: str | None) -> Iterator[int]:
+    """The messages picked by a selection like ``"0,2-4,7-"`` (0-based, inclusive ranges)."""
     if not selection:
         yield from range(len(events))
         return

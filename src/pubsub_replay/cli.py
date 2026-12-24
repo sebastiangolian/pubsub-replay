@@ -74,6 +74,17 @@ def header(text: str) -> tuple[str, str]:
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
+def _add_where_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--where",
+        action="append",
+        type=assignment,
+        metavar="PATH=VALUE",
+        help="only messages with this value, e.g. attributes.event=created or data.user.id=7"
+        " (repeatable: all have to match)",
+    )
+
+
 def _add_existing_file_options(command: argparse.ArgumentParser) -> None:
     group = command.add_mutually_exclusive_group()
     group.add_argument("--append", action="store_true", help="add to the file if it already exists")
@@ -189,6 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("--width", type=positive_int, default=100, help="payload preview width")
     show.add_argument("--full", action="store_true", help="print whole payloads, JSON indented")
     show.add_argument("--select", type=filled, metavar="0,2-4,7-", help="show only these messages")
+    _add_where_option(show)
     show.set_defaults(func=commands.show)
 
     replay = subparsers.add_parser("replay", help="send a recording to a topic or a push endpoint")
@@ -205,6 +217,7 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument(
         "--select", type=filled, metavar="0,2-4,7-", help="replay only these messages (numbered as in `show`)"
     )
+    _add_where_option(replay)
     replay.add_argument(
         "--set",
         action="append",
