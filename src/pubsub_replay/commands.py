@@ -159,7 +159,11 @@ def tap(args: argparse.Namespace) -> int:
         stop = f"{args.max} message(s)" + (
             f" or {args.idle_timeout:g}s idle" if args.idle_timeout is not None else ""
         )
-        print(f"Tapping {topic} via {pubsub.short_name(subscription)}; stops after {stop} or Ctrl+C.")
+        # Flushed, because a script may wait for this line before it triggers anything.
+        print(
+            f"Tapping {topic} via {pubsub.short_name(subscription)}; stops after {stop} or Ctrl+C.",
+            flush=True,
+        )
         events = pubsub.pull_events(
             subscription, max_messages=args.max, ack=True, idle_timeout=args.idle_timeout, notify=_warn
         )

@@ -9,7 +9,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from pubsub_replay import Event, replay_events, write_recording
+from pubsub_replay import Event, read_recording, replay_events, write_recording
 
 pytest_plugins = ["pytester"]
 
@@ -172,3 +172,11 @@ def test_a_header_replaces_the_one_with_the_same_name(make_client):
     )
 
     assert [headers["content-type"] for headers in consumer.headers] == ["text/xml", "text/plain"]
+
+
+def test_recordings_can_be_given_as_text_paths(tmp_path):
+    path = str(tmp_path / "events.jsonl")
+
+    write_recording(path, EVENTS)
+
+    assert read_recording(path) == EVENTS

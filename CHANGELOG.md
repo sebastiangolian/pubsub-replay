@@ -26,6 +26,7 @@
 
 ### Fixed
 
+- A script that waited for the first line of `tap` got it only with the first message.
 - `topics --match` also matched the project id.
 - `record` failed on a subscription whose topic was deleted.
 - `cleanup` stopped at the first subscription that was already gone.
