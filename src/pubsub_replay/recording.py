@@ -205,7 +205,7 @@ def check_output(
 
 
 def write_recording(
-    path: Path,
+    path: str | Path,
     events: Iterable[Event],
     *,
     raw: bool = False,
@@ -217,6 +217,7 @@ def write_recording(
     finds nothing leaves an existing recording as it was. ``written`` is told about each event in the file.
 
     ``raw`` stores every payload as base64, ``exact`` only those whose bytes would change otherwise."""
+    path = Path(path)
     count = 0
     f = None
     schemas = set()
@@ -249,7 +250,8 @@ def _lacks_final_newline(path: Path) -> bool:
     return path.exists() and path.read_bytes()[-1:] not in (b"", b"\n")
 
 
-def read_recording(path: Path) -> list[Event]:
+def read_recording(path: str | Path) -> list[Event]:
+    path = Path(path)
     try:
         lines = path.read_text(encoding="utf-8").split("\n")
     except UnicodeDecodeError:
