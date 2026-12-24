@@ -174,7 +174,9 @@ def test_a_missing_extra_is_reported(monkeypatch):
 
     monkeypatch.setitem(schemas.CODECS, "avro", codec)
 
-    with pytest.raises(ValueError, match=r"fastavro is missing: pip install 'pubsub-replay\[schemas\]'"):
+    with pytest.raises(
+        ValueError, match="fastavro is missing: install pubsub-replay with the 'schemas' extra"
+    ):
         _ = Schema("s", "avro", "{}").codec
 
 

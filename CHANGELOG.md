@@ -1,0 +1,38 @@
+# Changelog
+
+## 0.2.0
+
+### Added
+
+- `tap --filter` and `tap --since`.
+- Payloads of topics with a protobuf or Avro schema are recorded as JSON that can be edited and redacted.
+- Push delivery with retries (`--attempts`, `--min-backoff`, `--max-backoff`), `--ack-deadline`, `--concurrency`,
+  `--dead-letter`, `--header` and `--no-wrapper`.
+- `replay --set PATH=VALUE`.
+- `replay_events` for Python, also as a pytest fixture.
+- `record --append` and `--overwrite`, the same for `tap`.
+- Topics and subscriptions can be given by name in `record` and `replay`.
+
+### Changed
+
+- `record` and `tap` refuse a file that already holds messages unless `--append` or `--overwrite` is passed.
+- `replay --push` exits with 1 when a message was not acked. Only status 200, 201, 202 and 204 is an ack, redirects
+  are not followed, and the consumer has 10 seconds to answer instead of 30.
+- Mistakes in a recording, such as a misspelled field or bad base64, are errors that name the line.
+- A recording line without `encoding` is JSON or text. It used to be read as base64.
+
+### Fixed
+
+- A `record` that failed emptied the file it was pointed at.
+- With expired credentials, or without the emulator running, every command hung.
+- JSON that Python cannot hold exactly was changed on the way, and an unpaired surrogate ended the recording.
+- `--redact` said nothing about payloads it could not read.
+- Copies of a hand-written message made with `--duplicate` had different message ids.
+- A message with an attribute named `topic` or `data` could not be published, and one named `timeout` was dropped.
+- A message was listed as recorded before it was in the file, so Ctrl+C could lose it.
+- `kill` or a closed terminal left the temporary subscription of a `tap` behind.
+- `replay --topic` is much faster, because it publishes in batches.
+
+## 0.1.0
+
+- `topics`, `tap`, `cleanup`, `record`, `show` and `replay`, regional endpoints.

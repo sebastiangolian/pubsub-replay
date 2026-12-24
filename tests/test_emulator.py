@@ -211,7 +211,7 @@ def test_record_decodes_a_topic_with_an_avro_schema(tmp_path, pubsub, capsys):
 
 
 def tap_process(topic, recording, *options):
-    command = [sys.executable, "-u", "-m", "pubsub_replay.cli", "tap", topic, "-o", str(recording), *options]
+    command = [sys.executable, "-u", "-m", "pubsub_replay", "tap", topic, "-o", str(recording), *options]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     assert "Tapping" in process.stdout.readline()
     return process
