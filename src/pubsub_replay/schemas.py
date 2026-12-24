@@ -41,7 +41,9 @@ class Schema:
         try:
             return CODECS[self.type](self.definition)
         except ImportError as e:
-            raise ValueError(f"{e.name} is missing: pip install 'pubsub-replay[schemas]'") from None
+            raise ValueError(
+                f"{e.name} is missing: install pubsub-replay with the 'schemas' extra (see the README)"
+            ) from None
 
 
 class ProtobufCodec:

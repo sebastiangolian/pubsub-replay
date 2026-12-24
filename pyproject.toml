@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pubsub-replay"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Record, inspect and replay Google Cloud Pub/Sub messages for local testing"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,6 +19,9 @@ pubsub-replay = "pubsub_replay.cli:main"
 
 [project.entry-points.pytest11]
 pubsub_replay = "pubsub_replay.pytest_plugin"
+
+[tool.hatch.version]
+path = "src/pubsub_replay/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pubsub_replay"]

@@ -1,138 +1,103 @@
 # pubsub-replay
 
+[![CI](https://github.com/sebastiangolian/pubsub-replay/actions/workflows/ci.yml/badge.svg)](https://github.com/sebastiangolian/pubsub-replay/actions/workflows/ci.yml)
+
 Record, inspect and replay Google Cloud Pub/Sub messages for local testing.
 
 Pub/Sub's own [seek](https://cloud.google.com/pubsub/docs/replay-overview) replays messages in the cloud, but you
-cannot edit them, and it does not help when the consumer runs on your laptop. `pubsub-replay` saves messages to a
-plain JSONL file that you can read and edit, then sends them again to the
-[emulator](https://cloud.google.com/pubsub/docs/emulator), a real topic, or straight to a push endpoint. It can also
-send duplicates, shuffle the order, or add delays, so you can test idempotency and retries.
+cannot edit them, and it does not help when the consumer runs on your laptop. `pubsub-replay`
 
-> Status: MVP sketch. The file format and flags may still change.
+- **records** messages of a live topic, without taking them from its consumers, into a JSONL file that you can read
+  and edit, protobuf and Avro payloads included,
+- **replays** them to the [emulator](https://cloud.google.com/pubsub/docs/emulator), a real topic, or straight to
+  a push endpoint on your machine,
+- **tests the consumer** with duplicates, a shuffled order, concurrent deliveries and retries, from the command line
+  or from [pytest](#in-tests).
+
+> Status: early. The file format and options may still change, see the [changelog](CHANGELOG.md).
 
 ## Install
 
+Python 3.11 or newer. The package is not on PyPI yet:
+
 ```bash
-make setup                 # .venv with the package and dev tools (Python 3.11+, PYTHON=... to override)
-source .venv/bin/activate
-pubsub-replay --help
+pip install "pubsub-replay[schemas] @ git+https://github.com/sebastiangolian/pubsub-replay"
 ```
 
-## Usage
+The `schemas` extra is only needed for [topics with a schema](#topics-with-a-schema).
+
+## Try it without the cloud
+
+The repository has a small [example recording](examples/course-events.jsonl):
+
+```console
+$ pubsub-replay show examples/course-events.jsonl
+[0] 2026-11-28T09:00:00Z key=course-42 attrs={'event': 'course.created'}
+    {"course_id": "course-42", "title": "Algebra 1", "owner": "***REDACTED***"}
+[1] 2026-11-28T09:00:05Z key=course-42 attrs={'event': 'course.published'}
+    {"course_id": "course-42", "version": 2}
+2 message(s)
+
+$ pubsub-replay replay examples/course-events.jsonl --push http://localhost:8080/pubsub/push --attempts 3
+[1/2] 1001: HTTP 500 (nack), attempt 1 of 3, next in 1 s [3 ms]
+[1/2] 1001: HTTP 204 (ack), attempt 2 of 3 [2 ms]
+[2/2] 1002: HTTP 204 (ack), attempt 1 of 3 [2 ms]
+2 message(s): 2 acked, 0 not acked; 3 delivery attempt(s)
+```
+
+The second message waited for the first one, because they share an ordering key.
+
+## Record
 
 ```bash
-# 1. See what the project has.
-pubsub-replay topics --project my-proj
-
-# 2. Tap a live topic: pick it from a numbered list (type text to filter), then trigger the flow in your app.
-#    A temporary subscription gets its own copy of each new message, so the running consumers lose nothing.
-#    It is deleted when you stop (Ctrl+C, --max, or --idle-timeout).
-pubsub-replay tap --project my-proj --redact email
-pubsub-replay tap course-events --project my-proj -o events.jsonl --max 20
-
-#    Record only some messages, or also those from the last hour if the topic retains messages.
+pubsub-replay topics --project my-proj                                 # topics and their subscriptions
+pubsub-replay tap --project my-proj                                    # pick a topic from a list and record it
+pubsub-replay tap course-events --project my-proj -o events.jsonl --max 20 --redact email
 pubsub-replay tap course-events --project my-proj --filter 'attributes.event = "course.created"' --since 1h
+```
 
-#    If a tap was killed before it could clean up, delete what it left behind.
-pubsub-replay cleanup --project my-proj
+`tap` creates a temporary subscription that gets its own copy of each message, so the running consumers lose nothing.
+Start it, then trigger the flow in your app. It stops after `--max` messages (100), after `--idle-timeout` seconds
+without any, or with Ctrl+C, and then deletes the subscription.
 
-#    Or record from an existing subscription. Messages are not acked by default, so they stay there,
-#    but they are held back from that subscription's consumer until their ack deadline passes.
-pubsub-replay record debug-sub --project my-proj -o events.jsonl --max 50 --redact email
+- It sees messages published after it starts. `--since` (`15m`, `2h`, `2026-01-31T12:00`) also brings back older ones,
+  if the topic has [message retention](https://cloud.google.com/pubsub/docs/topic-message-retention).
+- `--filter` takes the [filter syntax](https://cloud.google.com/pubsub/docs/subscription-message-filter) of Pub/Sub
+  subscriptions, which looks at attributes only.
+- The subscription is named `pubsub-replay-tap-<topic>-<id>`. If the process dies before it can delete it, run
+  `pubsub-replay cleanup --project my-proj`; Pub/Sub also removes it after a day without activity.
 
-# 3. Inspect, then edit events.jsonl in any editor.
-pubsub-replay show events.jsonl
+`record` pulls from a subscription that already exists:
 
-# 4. Replay to a topic (in the emulator here) ...
-pubsub-replay replay events.jsonl --topic projects/local/topics/courses --emulator localhost:8085
+```bash
+pubsub-replay record debug-sub --project my-proj -o events.jsonl --max 50
+```
 
-# ... or POST straight to a push endpoint, three times each, in random order.
-pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --duplicate 3 --shuffle --seed 1
+Messages are not acked unless you pass `--ack`, so they stay there, but the subscription's own consumer does not get
+them until their ack deadline passes.
 
-# 5. Test how the consumer copes: copies that arrive at the same time, retries, and what is left over.
-pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --duplicate 5 --concurrency 5
+## Replay
+
+```bash
+pubsub-replay replay events.jsonl --topic courses --project local --emulator localhost:8085
+pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push
+
+# copies that arrive at the same time, in random order
+pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --duplicate 5 --concurrency 5 --shuffle
+
+# retries, with what was never acked saved for another try
 pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --attempts 5 --dead-letter failed.jsonl
 
-# Change a value on the way out. An empty message_id gives each message a new id, for consumers that skip known ids.
-pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --set data.course_id=c-1 --set message_id=
+# only some messages, with a value changed and new ids for a consumer that skips the ids it has seen
+pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --select 0,2-4 \
+    --set data.course_id=c-1 --set message_id=
 ```
 
-| Command | Options |
-| --- | --- |
-| `topics` | `--project ID`, `--match TEXT`, `--emulator HOST:PORT` |
-| `tap [TOPIC]` | `--project ID`, `--match TEXT` (narrows the pick list), `--filter EXPR`, `--since WHEN`, `-o FILE` (default `<topic>-<timestamp>.jsonl`), `--append` \| `--overwrite`, `--max N` (default 100), `--idle-timeout SEC` (default: until Ctrl+C), `--redact KEY`, `--raw`, `--region R`, `--emulator HOST:PORT` |
-| `cleanup` | `--project ID`, `--yes` (do not ask), `--emulator HOST:PORT` |
-| `record SUBSCRIPTION -o FILE` | `--project ID`, `--append` \| `--overwrite`, `--max N` (default 100), `--ack`, `--idle-timeout SEC` (stop after N seconds without messages), `--redact KEY` (repeatable), `--raw`, `--region R`, `--emulator HOST:PORT` |
-| `show FILE` | `--width N` |
-| `replay FILE --topic T \| --push URL` | `--project ID`, `--select 0,2-4,7-`, `--set PATH=VALUE` (repeatable), `--duplicate N`, `--shuffle`, `--seed N`, `--delay SEC`, `--dry-run`, `--region R`, `--emulator HOST:PORT` |
-| `replay FILE --push URL` also takes | `--attempts N`, `--min-backoff SEC`, `--max-backoff SEC`, `--ack-deadline SEC`, `--concurrency N`, `--header 'NAME: VALUE'` (repeatable), `--no-wrapper`, `--dead-letter FILE`, `--subscription NAME` |
+`--dry-run` prints what would be sent. `--delay SEC` waits between messages, and `--seed N` repeats the same shuffle.
+`--set` changes a value in every message: `data.<path>` (list items by number), `attributes.<name>`, `ordering_key`,
+`message_id` or `publish_time`. See `pubsub-replay replay --help` for all options.
 
-The `--emulator` option sets `PUBSUB_EMULATOR_HOST`, so you can also export that variable instead. When it is set,
-every command talks to the emulator, so unset it before working with a real project.
-
-Topics and subscriptions can be given by name or as a full path (`projects/<project>/topics/<name>`). For a name,
-`--project` says where it is and defaults to `$GOOGLE_CLOUD_PROJECT`. Against real Pub/Sub, the commands use Application Default
-Credentials (`gcloud auth application-default login`). `topics` needs `pubsub.topics.list` and
-`pubsub.subscriptions.list` permissions, `tap` needs `roles/pubsub.editor` on the project to create and delete its
-subscription, and `record` needs `roles/pubsub.subscriber`. A tap subscription is named `pubsub-replay-tap-<topic>-<id>`
-and labeled `created-by=pubsub-replay-tap`. If it cannot be deleted, for example because the process was killed,
-Pub/Sub removes it after one day without activity, or `cleanup` removes it right away. A tap only sees messages
-published after it starts, unless `--since` (e.g. `15m`, `2h`, `2026-01-31T12:00`) brings back older ones from a
-topic with [message retention](https://cloud.google.com/pubsub/docs/topic-message-retention). `--filter` takes the
-[filter syntax](https://cloud.google.com/pubsub/docs/subscription-message-filter) of Pub/Sub subscriptions, which
-looks at attributes only.
-
-### Regional endpoints
-
-A topic whose message storage policy enforces it in transit accepts publish and pull only through the regional
-endpoint of an allowed region, e.g. `europe-west3-pubsub.googleapis.com`. `tap`, `record` and `replay --topic` read
-the topic's policy and switch to that endpoint on their own, and say so. Reading the policy needs
-`pubsub.topics.get` (and `pubsub.subscriptions.get` for `record`); without them, pass `--region` yourself.
-
-### Topics with a schema
-
-Messages of a topic with a [Pub/Sub schema](https://cloud.google.com/pubsub/docs/schemas) are often binary. With
-`pip install 'pubsub-replay[schemas]'`, `tap` and `record` download the schema and store such payloads as JSON that
-you can read, edit and `--redact`. This works for protobuf and Avro and needs `pubsub.schemas.get`. The schema goes
-into the recording too, so replaying needs no access to it:
-
-```json
-{"schema": "projects/my-proj/schemas/login@8b53e4a6", "type": "protobuf", "definition": "syntax = \"proto3\"; message Login { string user_id = 1; }"}
-{"message_id": "7", "attributes": {"event": "on-login"}, "encoding": "protobuf", "schema": "projects/my-proj/schemas/login@8b53e4a6", "data": {"user_id": "u1"}}
-```
-
-If a payload would lose something on the way to JSON and back, or the schema cannot be used, the message is stored
-as `base64` with a warning.
-
-Pub/Sub adds `googclient_schemaname`, `googclient_schemaencoding` and `googclient_schemarevisionid` to these
-messages, and they end up in the recording. It rejects attribute keys that start with `goog` on publish, so
-`replay --topic` leaves them out and lists them in its output. `--push` still sends them, as real push deliveries do.
-
-## Recording format
-
-Each line holds one message, see [examples/course-events.jsonl](examples/course-events.jsonl):
-
-```json
-{"message_id": "1001", "publish_time": "2026-11-28T09:00:00Z", "ordering_key": "course-42", "attributes": {"event": "course.created"}, "encoding": "json", "data": {"course_id": "course-42"}}
-```
-
-- `encoding` says how `data` is stored. `json` means a parsed JSON object or array, so you can edit it directly.
-  `text` means a UTF-8 string. `protobuf` and `avro` are for [topics with a schema](#topics-with-a-schema).
-  `base64` is used for anything else, or for every message with `--raw`.
-- A `json` payload is written back without whitespace when it is replayed. The value stays the same, but the bytes
-  can differ. Record with `--raw` if the exact bytes matter. JSON that would not survive the round trip, such as
-  numbers with more digits than a float holds or repeated keys, is stored as `text`.
-- Only `data` is required, so you can also write messages by hand. Without `encoding`, an object or array is `json`
-  and a string is `text`. A misspelled field or a value of the wrong type is an error that names the line.
-- Blank lines and lines that start with `//` are skipped, which lets you turn off a message without deleting it.
-- `record` and `tap` do not touch a file that already holds messages unless you pass `--append` or `--overwrite`,
-  and even then only once the first message arrives.
-- `--redact KEY` masks that key in attributes and anywhere in JSON payloads and those with a schema, before
-  anything is written to disk. A value in a schema that is not a string is left out or blanked instead. It cannot
-  look inside other payloads and warns when it meets one.
-  Recordings are git-ignored by default (`*.jsonl`) because they can contain real data.
-
-## Push delivery
+### Push delivery
 
 `--push` sends the same JSON envelope that a Pub/Sub push subscription POSTs: `message.data` (base64),
 `attributes`, `messageId`/`message_id`, `publishTime`/`publish_time`, `orderingKey`, and `subscription`. With
@@ -174,9 +139,75 @@ The options are those of the command: `select`, `set={"data.course_id": "c-1"}`,
 `status` and the number of the last `attempt`. Outside pytest, use `from pubsub_replay import replay_events`; it
 also takes a list of `Event` objects instead of a file.
 
+## Recording format
+
+Each line holds one message, see [examples/course-events.jsonl](examples/course-events.jsonl):
+
+```json
+{"message_id": "1001", "publish_time": "2026-11-28T09:00:00Z", "ordering_key": "course-42", "attributes": {"event": "course.created"}, "encoding": "json", "data": {"course_id": "course-42"}}
+```
+
+- `encoding` says how `data` is stored. `json` means a parsed JSON object or array, so you can edit it directly.
+  `text` means a UTF-8 string. `protobuf` and `avro` are for [topics with a schema](#topics-with-a-schema).
+  `base64` is used for anything else, or for every message with `--raw`.
+- A `json` payload is written back without whitespace when it is replayed. The value stays the same, but the bytes
+  can differ. Record with `--raw` if the exact bytes matter. JSON that would not survive the round trip, such as
+  numbers with more digits than a float holds or repeated keys, is stored as `text`.
+- Only `data` is required, so you can also write messages by hand. Without `encoding`, an object or array is `json`
+  and a string is `text`. A misspelled field or a value of the wrong type is an error that names the line.
+- Blank lines and lines that start with `//` are skipped, which lets you turn off a message without deleting it.
+- `record` and `tap` do not touch a file that already holds messages unless you pass `--append` or `--overwrite`,
+  and even then only once the first message arrives.
+- `--redact KEY` masks that key in attributes and anywhere in JSON payloads and those with a schema, before
+  anything is written to disk. A value in a schema that is not a string is left out or blanked instead. It cannot
+  look inside other payloads and warns when it meets one. In this repository, recordings are git-ignored
+  (`*.jsonl`) because they can contain real data; do the same in yours.
+
+## Topics with a schema
+
+Messages of a topic with a [Pub/Sub schema](https://cloud.google.com/pubsub/docs/schemas) are often binary. With
+the `schemas` extra installed, `tap` and `record` download the schema and store such payloads as JSON that you can
+read, edit and `--redact`. This works for protobuf and Avro and needs `pubsub.schemas.get`. The schema goes into the
+recording too, so replaying needs no access to it:
+
+```json
+{"schema": "projects/my-proj/schemas/login@8b53e4a6", "type": "protobuf", "definition": "syntax = \"proto3\"; message Login { string user_id = 1; }"}
+{"message_id": "7", "attributes": {"event": "on-login"}, "encoding": "protobuf", "schema": "projects/my-proj/schemas/login@8b53e4a6", "data": {"user_id": "u1"}}
+```
+
+If a payload would lose something on the way to JSON and back, or the schema cannot be used, the message is stored
+as `base64` with a warning.
+
+Pub/Sub adds `googclient_schemaname`, `googclient_schemaencoding` and `googclient_schemarevisionid` to these
+messages, and they end up in the recording. It rejects attribute keys that start with `goog` on publish, so
+`replay --topic` leaves them out and lists them in its output. `--push` still sends them, as real push deliveries do.
+
+## Projects, credentials and the emulator
+
+- Topics and subscriptions can be given by name or as a full path (`projects/<project>/topics/<name>`). For a name,
+  `--project` says where it is and defaults to `$GOOGLE_CLOUD_PROJECT`.
+- Google Cloud is reached with Application Default Credentials: `gcloud auth application-default login`.
+- `--emulator HOST:PORT` works with the emulator instead. It sets `PUBSUB_EMULATOR_HOST`, which you can also export
+  yourself. While it is set, every command talks to the emulator, so unset it before working with a real project.
+
+| Command | Permissions |
+| --- | --- |
+| `topics` | `pubsub.topics.list`, `pubsub.subscriptions.list` |
+| `tap`, `cleanup` | `roles/pubsub.editor` on the project, to create and delete the subscription |
+| `record` | `roles/pubsub.subscriber` |
+| `replay --topic` | `roles/pubsub.publisher` |
+
+### Regional endpoints
+
+A topic whose message storage policy enforces it in transit accepts publish and pull only through the regional
+endpoint of an allowed region, e.g. `europe-west3-pubsub.googleapis.com`. `tap`, `record` and `replay --topic` read
+the topic's policy and switch to that endpoint on their own, and say so. Reading the policy needs
+`pubsub.topics.get` (and `pubsub.subscriptions.get` for `record`); without them, pass `--region` yourself.
+
 ## Development
 
 ```bash
+make setup            # .venv with the package and dev tools (PYTHON=... to choose the interpreter)
 make test             # unit tests
 make lint             # ruff
 make test-emulator    # all tests, end-to-end ones included; starts the emulator in Docker if none is running

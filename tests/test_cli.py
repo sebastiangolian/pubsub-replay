@@ -294,7 +294,7 @@ def test_numbers_that_make_no_sense_are_refused(option, capsys):
 
 def test_show_into_a_closed_pipe_ends_quietly(tmp_path):
     file = write(tmp_path / "events.jsonl", *[{"data": "x" * 90}] * 5000)
-    command = [sys.executable, "-m", "pubsub_replay.cli", "show", file]
+    command = [sys.executable, "-m", "pubsub_replay", "show", file]
 
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         process.stdout.readline()
