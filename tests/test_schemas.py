@@ -389,6 +389,19 @@ def test_redact_does_not_miss_what_is_packed_in_an_any():
     assert redact_event(event, {"phone"}) == event
 
 
+def test_any_can_hold_a_message_that_the_schema_defines():
+    definition = """
+    syntax = "proto3";
+    package p;
+    import "google/protobuf/any.proto";
+    message A { google.protobuf.Any detail = 1; message B { string email = 1; int32 n = 2; } }
+    """
+    schema = Schema("s", "protobuf", definition)
+    message = {"detail": {"@type": "type.googleapis.com/p.A.B", "email": "a@b.pl", "n": 1}}
+
+    assert schema.codec.decode(schema.codec.encode(message)) == message
+
+
 def json_encoded(value, schema=PROTO):
     attributes = {"googclient_schemaencoding": "JSON", "googclient_schemaname": schema.name}
     return Event(json.dumps(value).encode(), attributes)

@@ -85,7 +85,8 @@ class ProtobufCodec:
         from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
         files = descriptor_pb2.FileDescriptorSet.FromString(_compile_proto(definition))
-        pool = descriptor_pool.DescriptorPool()
+        # JSON needs the pool to find the type packed in a google.protobuf.Any.
+        self._pool = pool = descriptor_pool.DescriptorPool()
         for file in files.file:  # imports come first
             pool.Add(file)
         messages = files.file[-1].message_type
@@ -99,7 +100,9 @@ class ProtobufCodec:
         from google.protobuf.json_format import MessageToDict
 
         try:
-            return MessageToDict(self._parse(data), preserving_proto_field_name=True)
+            return MessageToDict(
+                self._parse(data), preserving_proto_field_name=True, descriptor_pool=self._pool
+            )
         except TypeError as e:  # google.protobuf.Any holding a type that the schema does not define
             raise ValueError(f"the payload does not fit the schema: {e}") from None
 
@@ -109,7 +112,8 @@ class ProtobufCodec:
         if not isinstance(value, dict):
             raise ValueError("a protobuf message must be a JSON object")
         try:
-            return ParseDict(value, self._message()).SerializeToString(deterministic=True)
+            message = ParseDict(value, self._message(), descriptor_pool=self._pool)
+            return message.SerializeToString(deterministic=True)
         except (ParseError, AttributeError, TypeError) as e:
             raise ValueError(f"the data does not fit the schema: {e}") from None
 
