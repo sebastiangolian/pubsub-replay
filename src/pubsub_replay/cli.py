@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime
@@ -35,6 +36,21 @@ def _project(args: argparse.Namespace) -> str:
     if not project:
         raise ValueError("pass --project (or set GOOGLE_CLOUD_PROJECT)")
     return project
+
+
+def _path(args: argparse.Namespace, kind: str, name: str) -> str:
+    """Accept both a short name and the full ``projects/<project>/<kind>/<name>`` path."""
+    if "/" not in name:
+        return f"projects/{_project(args)}/{kind}/{name}"
+    if not re.fullmatch(rf"projects/[^/]+/{kind}/[^/]+", name):
+        raise ValueError(f"expected a name or projects/<project>/{kind}/<name>, got {name!r}")
+    return name
+
+
+def _matching_topics(args: argparse.Namespace) -> list[TopicInfo]:
+    from .pubsub import list_topics
+
+    return [t for t in list_topics(_project(args)) if not args.match or args.match.lower() in t.name.lower()]
 
 
 def format_topics(topics: list[TopicInfo], numbered: bool = False) -> str:
@@ -98,30 +114,24 @@ def _redacted(events: Iterable[Event], keys: set[str]) -> Iterator[Event]:
 
 
 def _cmd_topics(args: argparse.Namespace) -> int:
-    from .pubsub import list_topics, use_emulator
+    from .pubsub import connect
 
-    use_emulator(args.emulator)
-    topics = [
-        t for t in list_topics(_project(args)) if not args.match or args.match.lower() in t.name.lower()
-    ]
+    connect(args.emulator)
+    topics = _matching_topics(args)
     print(format_topics(topics) if topics else "No topics found.")
     return 0
 
 
 def _cmd_tap(args: argparse.Namespace) -> int:
-    from .pubsub import list_topics, pull_events, short_name, temporary_subscription, use_emulator
+    from .pubsub import connect, pull_events, short_name, temporary_subscription
 
     if args.out:
         check_output(args.out, append=args.append, overwrite=args.overwrite)
-    use_emulator(args.emulator)
-    if args.topic and args.topic.startswith("projects/"):
-        topic = args.topic
-    elif args.topic:
-        topic = f"projects/{_project(args)}/topics/{args.topic}"
+    connect(args.emulator)
+    if args.topic:
+        topic = _path(args, "topics", args.topic)
     else:
-        topics = [
-            t for t in list_topics(_project(args)) if not args.match or args.match.lower() in t.name.lower()
-        ]
+        topics = _matching_topics(args)
         if not topics:
             raise ValueError("no topics found")
         chosen = choose_topic(topics)
@@ -155,9 +165,9 @@ def _cmd_tap(args: argparse.Namespace) -> int:
 
 
 def _cmd_cleanup(args: argparse.Namespace, ask: Callable[[str], str] = input) -> int:
-    from .pubsub import delete_subscriptions, list_tap_subscriptions, use_emulator
+    from .pubsub import connect, delete_subscriptions, list_tap_subscriptions
 
-    use_emulator(args.emulator)
+    connect(args.emulator)
     names = list_tap_subscriptions(_project(args))
     if not names:
         print("No tap subscriptions found.")
@@ -181,14 +191,13 @@ def _recorded(count: int, out: Path) -> str:
 
 
 def _cmd_record(args: argparse.Namespace) -> int:
-    from .pubsub import pull_events, subscription_topic, use_emulator
+    from .pubsub import connect, pull_events, subscription_topic
 
     check_output(args.out, append=args.append, overwrite=args.overwrite)
-    use_emulator(args.emulator)
-    _use_region(args, None if args.region else subscription_topic(args.subscription))
-    events = pull_events(
-        args.subscription, max_messages=args.max, ack=args.ack, idle_timeout=args.idle_timeout
-    )
+    connect(args.emulator)
+    subscription = _path(args, "subscriptions", args.subscription)
+    _use_region(args, None if args.region else subscription_topic(subscription))
+    events = pull_events(subscription, max_messages=args.max, ack=args.ack, idle_timeout=args.idle_timeout)
     redacted = _redacted(events, set(args.redact or []))
     count = write_recording(args.out, redacted, raw=args.raw, append=args.append)
     print(_recorded(count, args.out) + (" (not acked)" if count and not args.ack else ""))
@@ -221,15 +230,28 @@ def _cmd_replay(args: argparse.Namespace) -> int:
             report(i, event, f"would send {preview(event)}{note}")
         return 0
 
-    if args.push:
-        sender = PushSender(args.push, subscription=args.subscription)
-    else:
-        from .pubsub import TopicPublisher, use_emulator
+    sent = 0
 
-        use_emulator(args.emulator)
-        _use_region(args, args.topic)
-        sender = TopicPublisher(args.topic)
-    run_plan(plan, sender, delay=args.delay, report=report)
+    def count(i: int, event: Event, result: str) -> None:
+        nonlocal sent
+        sent += 1
+        report(i, event, result)
+
+    try:
+        if args.push:
+            run_plan(
+                plan, PushSender(args.push, subscription=args.subscription), delay=args.delay, report=count
+            )
+        else:
+            from .pubsub import TopicPublisher, connect
+
+            topic = _path(args, "topics", args.topic)
+            connect(args.emulator)
+            _use_region(args, topic)
+            TopicPublisher(topic).send_all(plan, delay=args.delay, report=count)
+    finally:
+        if 0 < sent < len(plan):
+            print(f"Stopped after {sent} of {len(plan)} message(s).", file=sys.stderr)
     return 0
 
 
@@ -302,7 +324,8 @@ def build_parser() -> argparse.ArgumentParser:
     cleanup.set_defaults(func=_cmd_cleanup)
 
     record = commands.add_parser("record", help="pull messages from a subscription into a JSONL file")
-    record.add_argument("subscription", help="projects/<project>/subscriptions/<name>")
+    record.add_argument("subscription", help="subscription name or full path")
+    record.add_argument("--project", help="GCP project id (default: $GOOGLE_CLOUD_PROJECT)")
     record.add_argument("-o", "--out", type=Path, required=True, help="recording file to write")
     _add_existing_file_options(record)
     record.add_argument("--max", type=positive_int, default=100, help="stop after N messages (default: 100)")
@@ -330,8 +353,9 @@ def build_parser() -> argparse.ArgumentParser:
     replay = commands.add_parser("replay", help="send a recording to a topic or a push endpoint")
     replay.add_argument("file", type=Path)
     target = replay.add_mutually_exclusive_group(required=True)
-    target.add_argument("--topic", help="publish to projects/<project>/topics/<name>")
+    target.add_argument("--topic", help="publish to this topic (name or full path)")
     target.add_argument("--push", metavar="URL", help="POST push envelopes to this endpoint")
+    replay.add_argument("--project", help="GCP project id for --topic (default: $GOOGLE_CLOUD_PROJECT)")
     replay.add_argument(
         "--subscription", default=DEFAULT_SUBSCRIPTION, help="subscription name in push envelopes"
     )
@@ -373,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 1
     except _expected_errors() as e:
-        print(f"error: {e}", file=sys.stderr)
+        print(f"error: {e or type(e).__name__}", file=sys.stderr)
         return 1
 
 

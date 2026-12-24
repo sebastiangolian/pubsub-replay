@@ -9,8 +9,9 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import socket
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -41,6 +42,51 @@ def use_emulator(host: str | None) -> None:
     """Point the Pub/Sub clients at an emulator; they read PUBSUB_EMULATOR_HOST when created."""
     if host:
         os.environ["PUBSUB_EMULATOR_HOST"] = host
+
+
+def connect(emulator: str | None) -> None:
+    """Choose the emulator or Google Cloud and check that it can be used at all.
+
+    The Pub/Sub clients keep retrying when the emulator is down or the credentials have expired, so without
+    this check a command would hang for minutes and then fail with a gRPC error.
+    """
+    use_emulator(emulator)
+    if host := os.environ.get("PUBSUB_EMULATOR_HOST"):
+        _check_emulator(host)
+    else:
+        _check_credentials()
+
+
+def _check_emulator(address: str) -> None:
+    host, _, port = address.rpartition(":")
+    if not host or "/" in host or not port.isdigit():
+        raise ConnectionError(f"the emulator address must be HOST:PORT, got {address!r}")
+    try:
+        socket.create_connection((host.strip("[]"), int(port)), timeout=3).close()
+    except (OSError, OverflowError) as e:
+        raise ConnectionError(
+            f"no Pub/Sub emulator answers at {address} ({e}); start it, or unset PUBSUB_EMULATOR_HOST"
+            " to use Google Cloud"
+        ) from e
+
+
+def _check_credentials() -> None:
+    import google.auth
+    from google.auth import exceptions
+    from google.auth.transport.requests import Request
+
+    login = "run `gcloud auth application-default login`"
+    try:
+        credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/pubsub"])
+        credentials.refresh(Request())
+    except exceptions.DefaultCredentialsError:
+        raise PermissionError(f"no Google Cloud credentials: {login}, or pass --emulator") from None
+    except exceptions.RefreshError as e:
+        raise PermissionError(
+            f"Google Cloud did not accept your credentials: {login} ({e.args[0]})"
+        ) from None
+    except exceptions.TransportError as e:
+        raise ConnectionError(f"cannot reach Google Cloud: {e}") from None
 
 
 _api_endpoint: str | None = None
@@ -266,25 +312,78 @@ def pull_events(
 class TopicPublisher:
     """Publishes events to a topic, keeping attributes and ordering keys."""
 
+    # Pub/Sub accepts 1000 messages and 10 MB in one request.
+    BATCH_MESSAGES = 100
+    BATCH_BYTES = 5_000_000
+
     def __init__(self, topic: str):
         from google.cloud import pubsub_v1
 
         self.topic = topic
-        self._client = pubsub_v1.PublisherClient(
-            publisher_options=pubsub_v1.types.PublisherOptions(enable_message_ordering=True),
-            client_options=_client_options(),
-        )
+        self._client = pubsub_v1.PublisherClient(client_options=_client_options())
 
-    def send(self, event: Event) -> str:
-        attributes, dropped = publishable_attributes(event.attributes)
-        future = self._client.publish(self.topic, event.data, ordering_key=event.ordering_key, **attributes)
-        try:
-            result = f"published as {future.result(timeout=30)}"
-        except Exception:
-            if event.ordering_key:  # a failed publish pauses its ordering key until resumed
-                self._client.resume_publish(self.topic, event.ordering_key)
-            raise
-        return result + (f" (left out reserved attributes: {', '.join(dropped)})" if dropped else "")
+    def send_all(
+        self,
+        plan: list[Event],
+        *,
+        delay: float = 0.0,
+        report: Callable[[int, Event, str], None] = lambda i, event, result: None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        """Publish in order: one by one with a ``delay``, otherwise many messages per request."""
+        for i, event in enumerate(plan):
+            if not event.data and not publishable_attributes(event.attributes)[0]:
+                raise ValueError(f"message {i + 1} of {len(plan)} has no data and no attributes to publish")
+        sent = 0
+        for batch in self._batches(plan, 1 if delay else self.BATCH_MESSAGES):
+            if sent and delay:
+                sleep(delay)
+            for event, message_id in zip(batch, self._publish(batch), strict=True):
+                dropped = publishable_attributes(event.attributes)[1]
+                note = f" (left out reserved attributes: {', '.join(dropped)})" if dropped else ""
+                report(sent, event, f"published as {message_id}{note}")
+                sent += 1
+
+    def _batches(self, plan: list[Event], max_messages: int) -> Iterator[list[Event]]:
+        """Split ``plan`` without reordering it; one request may only hold one ordering key."""
+        batch: list[Event] = []
+        size = 0
+        for event in plan:
+            if batch and (
+                len(batch) == max_messages
+                or event.ordering_key != batch[0].ordering_key
+                or size + len(event.data) > self.BATCH_BYTES
+            ):
+                yield batch
+                batch, size = [], 0
+            batch.append(event)
+            size += len(event.data)
+        if batch:
+            yield batch
+
+    def _publish(self, batch: list[Event]) -> list[str]:
+        from google.api_core import exceptions
+        from google.api_core.retry import Retry, if_exception_type
+        from google.pubsub_v1 import PublisherClient, PubsubMessage
+
+        messages = [
+            PubsubMessage(
+                data=event.data,
+                attributes=publishable_attributes(event.attributes)[0],
+                ordering_key=event.ordering_key,
+            )
+            for event in batch
+        ]
+        # The generated method, because pubsub_v1's own ``publish`` takes attributes as keyword arguments
+        # and so cannot send one named "topic" or "timeout".
+        response = PublisherClient.publish(
+            self._client,
+            topic=self.topic,
+            messages=messages,
+            retry=Retry(if_exception_type(exceptions.ServiceUnavailable, exceptions.Aborted), timeout=30),
+            timeout=30,
+        )
+        return list(response.message_ids)
 
 
 def publishable_attributes(attributes: dict[str, str]) -> tuple[dict[str, str], list[str]]:
