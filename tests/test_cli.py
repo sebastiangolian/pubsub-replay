@@ -456,3 +456,24 @@ def test_moment_reads_a_time():
 def test_moment_refuses_what_is_not_in_the_past(text):
     with pytest.raises(argparse.ArgumentTypeError):
         moment(text)
+
+
+def test_replay_with_set_changes_what_is_sent(tmp_path, push_endpoint):
+    file = write(tmp_path / "events.jsonl", {"message_id": "1", "data": {"user": {"id": 1}}})
+
+    command = [
+        "replay",
+        file,
+        "--push",
+        push_endpoint.url,
+        "--set",
+        "data.user.id=7",
+        "--set",
+        "attributes.a=b",
+    ]
+    assert main([*command, "--set", "message_id="]) == 0
+
+    [request] = push_endpoint.requests
+    assert json.loads(base64.b64decode(request["message"]["data"])) == {"user": {"id": 7}}
+    assert request["message"]["attributes"] == {"a": "b"}
+    assert request["message"]["messageId"] not in ("", "1")

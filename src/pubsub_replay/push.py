@@ -148,4 +148,4 @@ class PushSender:
             if isinstance(reason, TimeoutError):
                 return Answer(False, f"no answer within {self.ack_deadline:g} s")
             return Answer(False, f"connection failed: {reason or type(reason).__name__}")
-        return Answer(status in ACK_STATUSES, f"HTTP {status}")
+        return Answer(status in ACK_STATUSES, f"HTTP {status}", status)

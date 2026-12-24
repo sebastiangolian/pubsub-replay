@@ -52,6 +52,9 @@ pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --dup
 # 5. Test how the consumer copes: copies that arrive at the same time, retries, and what is left over.
 pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --duplicate 5 --concurrency 5
 pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --attempts 5 --dead-letter failed.jsonl
+
+# Change a value on the way out. An empty message_id gives each message a new id, for consumers that skip known ids.
+pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --set data.course_id=c-1 --set message_id=
 ```
 
 | Command | Options |
@@ -61,7 +64,7 @@ pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --att
 | `cleanup` | `--project ID`, `--yes` (do not ask), `--emulator HOST:PORT` |
 | `record SUBSCRIPTION -o FILE` | `--project ID`, `--append` \| `--overwrite`, `--max N` (default 100), `--ack`, `--idle-timeout SEC` (stop after N seconds without messages), `--redact KEY` (repeatable), `--raw`, `--region R`, `--emulator HOST:PORT` |
 | `show FILE` | `--width N` |
-| `replay FILE --topic T \| --push URL` | `--project ID`, `--select 0,2-4,7-`, `--duplicate N`, `--shuffle`, `--seed N`, `--delay SEC`, `--dry-run`, `--region R`, `--emulator HOST:PORT` |
+| `replay FILE --topic T \| --push URL` | `--project ID`, `--select 0,2-4,7-`, `--set PATH=VALUE` (repeatable), `--duplicate N`, `--shuffle`, `--seed N`, `--delay SEC`, `--dry-run`, `--region R`, `--emulator HOST:PORT` |
 | `replay FILE --push URL` also takes | `--attempts N`, `--min-backoff SEC`, `--max-backoff SEC`, `--ack-deadline SEC`, `--concurrency N`, `--header 'NAME: VALUE'` (repeatable), `--no-wrapper`, `--dead-letter FILE`, `--subscription NAME` |
 
 The `--emulator` option sets `PUBSUB_EMULATOR_HOST`, so you can also export that variable instead. When it is set,
@@ -150,6 +153,27 @@ are HTTP headers, as with payload unwrapping.
 - **Authentication.** Pass any header yourself, for example for a Cloud Run service that requires a token:
   `--header "Authorization: Bearer $(gcloud auth print-identity-token)"`.
 
+## In tests
+
+Installing the package adds a `replay_events` fixture to pytest. It takes a recording from the folder of the test
+file and delivers it to your app, through the test client of FastAPI, Starlette or Flask, or to a URL:
+
+```python
+from fastapi.testclient import TestClient
+from myapp import app, enrollments
+
+def test_duplicates_enroll_once(replay_events):
+    deliveries = replay_events("enrolled.jsonl", TestClient(app), "/pubsub/push", duplicate=3)
+
+    assert all(delivery.acked for delivery in deliveries)
+    assert enrollments.count() == 1
+```
+
+The options are those of the command: `select`, `set={"data.course_id": "c-1"}`, `duplicate`, `shuffle`, `seed`,
+`concurrency`, `attempts`, `headers`, `wrapped=False` and so on. Each delivery has the `event`, `acked`, the HTTP
+`status` and the number of the last `attempt`. Outside pytest, use `from pubsub_replay import replay_events`; it
+also takes a list of `Event` objects instead of a file.
+
 ## Development
 
 ```bash
@@ -158,8 +182,3 @@ make lint             # ruff
 make test-emulator    # all tests, end-to-end ones included; starts the emulator in Docker if none is running
 make emulator-up      # keep an emulator running on localhost:8085; stop it with make emulator-down
 ```
-
-## Ideas for later
-
-- `--transform` with a small expression to change payloads on the fly, instead of editing the file.
-- A pytest helper: `replay_events("events.jsonl", push=client)` for consumers' integration tests.
