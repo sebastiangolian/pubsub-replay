@@ -293,16 +293,26 @@ def can_redact(event: Event) -> bool:
     return not event.data or event.schema is not None or _redactable(event) is not None
 
 
+def printable(text: str) -> str:
+    """Escape line breaks and control characters, which could otherwise garble or control the terminal."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in text)
+
+
 def preview(event: Event, width: int = 60) -> str:
     encoding, value = event_payload(event)
-    text = value if encoding in ("text", "base64") else json.dumps(value, ensure_ascii=False)
+    text = printable(value if encoding in ("text", "base64") else json.dumps(value, ensure_ascii=False))
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
 def iter_selected(events: list[Event], selection: str | None) -> Iterator[Event]:
     """Yield events picked by a selection like ``"0,2-4,7-"`` (0-based, inclusive ranges)."""
+    for i in selected_indexes(events, selection):
+        yield events[i]
+
+
+def selected_indexes(events: list[Event], selection: str | None) -> Iterator[int]:
     if not selection:
-        yield from events
+        yield from range(len(events))
         return
     for part in selection.split(","):
         match = re.fullmatch(r"\s*(\d+)\s*(?:(-)\s*(\d*)\s*)?", part)
@@ -316,4 +326,4 @@ def iter_selected(events: list[Event], selection: str | None) -> Iterator[Event]
                 raise IndexError(f"message {i} does not exist: the recording has {len(events)} message(s)")
         if last < start:
             raise ValueError(f"the selection {part.strip()!r} runs backwards")
-        yield from events[start : last + 1]
+        yield from range(start, last + 1)

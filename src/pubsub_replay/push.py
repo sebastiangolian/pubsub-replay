@@ -58,16 +58,16 @@ def push_envelope(
 def unwrapped_headers(event: Event, subscription: str = DEFAULT_SUBSCRIPTION) -> dict[str, str]:
     """The headers of an unwrapped push with metadata: the body is the payload, the rest goes here.
 
-    An attribute that HTTP cannot carry as a header is left out.
+    What HTTP cannot carry as a header, such as a value with a line break, is left out.
     """
     message = push_envelope(event)["message"]
-    headers = {k: v for k, v in event.attributes.items() if _HEADER_NAME.fullmatch(k) and _is_header_value(v)}
+    headers = dict(event.attributes)
     headers["x-goog-pubsub-subscription-name"] = subscription
     headers["x-goog-pubsub-message-id"] = message["messageId"]
     headers["x-goog-pubsub-publish-time"] = message["publishTime"]
     if event.ordering_key:
         headers["x-goog-ordering-key"] = event.ordering_key
-    return headers
+    return {k: v for k, v in headers.items() if _HEADER_NAME.fullmatch(k) and _is_header_value(v)}
 
 
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")

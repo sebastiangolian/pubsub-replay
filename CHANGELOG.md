@@ -9,6 +9,7 @@
 - Push delivery with retries (`--attempts`, `--min-backoff`, `--max-backoff`), `--ack-deadline`, `--concurrency`,
   `--dead-letter`, `--header` and `--no-wrapper`.
 - `replay --set PATH=VALUE`.
+- `show --select` and `show --full`.
 - `replay_events` for Python, also as a pytest fixture.
 - `record --append` and `--overwrite`, the same for `tap`.
 - Topics and subscriptions can be given by name in `record` and `replay`.
@@ -23,6 +24,9 @@
 
 ### Fixed
 
+- After `record` without `--ack`, the subscription's consumer had to wait for the ack deadline to get the messages.
+- Control characters in a message went to the terminal as they were.
+- `cleanup` did not say that it also ends taps that are still running.
 - A `record` that failed emptied the file it was pointed at.
 - With expired credentials, or without the emulator running, every command hung.
 - JSON that Python cannot hold exactly was changed on the way, and an unpaired surrogate ended the recording.

@@ -29,7 +29,7 @@ def test_show_lists_messages(tmp_path, capsys):
     assert main(["show", file]) == 0
 
     out = capsys.readouterr().out
-    assert '[0] - key=k\n    {"a": 1}' in out
+    assert '[0] - id=1 key=k\n    {"a": 1}' in out
     assert "[1] -\n    hello" in out
     assert "2 message(s)" in out
 
@@ -193,8 +193,9 @@ def test_region_is_not_detected_against_the_emulator(detected_regions, monkeypat
 def tap_leftovers(monkeypatch):
     deleted = []
     names = ["projects/p/subscriptions/pubsub-replay-tap-orders-1a2b3c"]
+    taps = [pubsub.TapSubscription(names[0], datetime.now(UTC) - timedelta(minutes=95))]
     monkeypatch.setattr(pubsub, "connect", lambda emulator: None)
-    monkeypatch.setattr(pubsub, "list_tap_subscriptions", lambda project: list(names))
+    monkeypatch.setattr(pubsub, "list_tap_subscriptions", lambda project: taps)
     monkeypatch.setattr(pubsub, "delete_subscriptions", deleted.extend)
     return names, deleted
 
@@ -208,11 +209,12 @@ def test_cleanup_deletes_tap_subscriptions_only_when_confirmed(tap_leftovers, an
     assert deleted == (names if deletes else [])
 
 
-def test_cleanup_with_yes_does_not_ask(tap_leftovers):
+def test_cleanup_with_yes_does_not_ask(tap_leftovers, capsys):
     names, deleted = tap_leftovers
 
     assert main(["cleanup", "--project", "p", "--yes"]) == 0
     assert deleted == names
+    assert f"{names[0]}  (started 1 h 35 min ago)" in capsys.readouterr().out
 
 
 def test_cleanup_without_a_terminal_needs_yes(tap_leftovers, capsys):
@@ -477,3 +479,35 @@ def test_replay_with_set_changes_what_is_sent(tmp_path, push_endpoint):
     assert json.loads(base64.b64decode(request["message"]["data"])) == {"user": {"id": 7}}
     assert request["message"]["attributes"] == {"a": "b"}
     assert request["message"]["messageId"] not in ("", "1")
+
+
+def test_show_picks_messages_and_prints_them_whole(tmp_path, capsys):
+    file = write(
+        tmp_path / "events.jsonl",
+        {"data": "skipped"},
+        {"message_id": "7", "data": {"a": ["x" * 200]}},
+        {"data": "a\nb"},
+    )
+
+    assert main(["show", file, "--select", "1-", "--full"]) == 0
+
+    out = capsys.readouterr().out
+    assert "skipped" not in out
+    assert '[1] - id=7\n    {\n      "a": [\n        "' + "x" * 200 + '"\n      ]\n    }\n' in out
+    assert "[2] -\n    a\n    b\n2 of 3 message(s)\n" in out
+
+
+@pytest.mark.parametrize("options", [[], ["--full"]])
+def test_show_does_not_pass_control_characters_to_the_terminal(tmp_path, capsys, options):
+    evil = "\x1b]0;title\x07\u202e"
+    file = write(
+        tmp_path / "events.jsonl",
+        {"message_id": evil, "ordering_key": evil, "attributes": {evil: evil}, "data": evil},
+        {"data": {evil: evil}},
+    )
+
+    assert main(["show", file, *options]) == 0
+
+    out = capsys.readouterr().out
+    assert not {"\x1b", "\x07", "\u202e"} & set(out)
+    assert "\\x1b]0;title\\x07\\u202e" in out

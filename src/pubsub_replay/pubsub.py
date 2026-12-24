@@ -20,6 +20,7 @@ from .recording import Event
 from .schemas import Schema
 
 TAP_PREFIX = "pubsub-replay-tap"
+STARTED_FORMAT = "%Y%m%d-%H%M%S"  # UTC; a label value may hold only a-z, 0-9, _ and -
 
 
 @dataclass
@@ -33,6 +34,12 @@ class SubscriptionInfo:
 class TopicInfo:
     name: str
     subscriptions: list[SubscriptionInfo] = field(default_factory=list)
+
+
+@dataclass
+class TapSubscription:
+    name: str
+    started: datetime | None = None
 
 
 def short_name(path: str) -> str:
@@ -211,7 +218,7 @@ def temporary_subscription(topic: str, *, filter: str = "", since: datetime | No
             "topic": topic,
             "ack_deadline_seconds": 60,
             "expiration_policy": {"ttl": {"seconds": 24 * 3600}},
-            "labels": {"created-by": TAP_PREFIX},
+            "labels": {"created-by": TAP_PREFIX, "started": f"{datetime.now(UTC):{STARTED_FORMAT}}"},
             "filter": filter,
             "enable_message_ordering": ordered,
         },
@@ -247,17 +254,27 @@ def _check_retention(topic: str, since: datetime) -> None:
         raise ValueError(f"{short_name(topic)} retains messages only for {retention}; choose a later --since")
 
 
-def list_tap_subscriptions(project: str) -> list[str]:
-    """Subscriptions left behind by ``tap`` (e.g. after the process was killed), sorted by name."""
+def list_tap_subscriptions(project: str) -> list[TapSubscription]:
+    """The subscriptions of ``tap``: those left behind and those of taps that are running now."""
     from google.cloud import pubsub_v1
 
     prefix = f"projects/{project}/subscriptions/{TAP_PREFIX}-"
     with pubsub_v1.SubscriberClient(client_options=_client_options()) as subscriber:
         return sorted(
-            subscription.name
-            for subscription in subscriber.list_subscriptions(request={"project": f"projects/{project}"})
-            if subscription.name.startswith(prefix) or subscription.labels.get("created-by") == TAP_PREFIX
+            (
+                TapSubscription(subscription.name, _started(subscription.labels.get("started", "")))
+                for subscription in subscriber.list_subscriptions(request={"project": f"projects/{project}"})
+                if subscription.name.startswith(prefix) or subscription.labels.get("created-by") == TAP_PREFIX
+            ),
+            key=lambda tap: tap.name,
         )
+
+
+def _started(label: str) -> datetime | None:
+    try:
+        return datetime.strptime(label, STARTED_FORMAT).replace(tzinfo=UTC)
+    except ValueError:
+        return None
 
 
 def delete_subscriptions(names: list[str]) -> None:
@@ -282,13 +299,15 @@ def pull_events(
     quietly, so whatever was recorded so far is kept.
 
     Without ``ack`` the messages stay in the subscription and are redelivered after their ack deadline,
-    so a message seen twice in one session (same ``message_id``) is yielded once.
+    so a message seen twice in one session (same ``message_id``) is yielded once. In the end they are
+    released, so that the subscription's own consumer gets them right away.
     """
     from google.api_core import exceptions
     from google.cloud import pubsub_v1
 
     subscriber = pubsub_v1.SubscriberClient(client_options=_client_options())
     seen: set[str] = set()
+    held: list[str] = []  # ack ids of messages that go back to the subscription
     last_message_at = time.monotonic()
 
     def idle() -> bool:
@@ -321,7 +340,8 @@ def pull_events(
                     ack_ids.append(received.ack_id)  # a redelivery of something already recorded
                     continue
                 if len(seen) >= max_messages:
-                    continue  # not recorded, so never acked: it stays in the subscription
+                    held.append(received.ack_id)  # not recorded, so never acked
+                    continue
                 ack_ids.append(received.ack_id)
                 seen.add(message.message_id)
                 last_message_at = time.monotonic()
@@ -332,10 +352,29 @@ def pull_events(
                     message_id=message.message_id,
                     publish_time=_timestamp(message.publish_time),
                 )
-            if ack and ack_ids:
+            if not ack:
+                held += ack_ids
+            elif ack_ids:
                 subscriber.acknowledge(request={"subscription": subscription, "ack_ids": ack_ids})
     finally:
+        _release(subscriber, subscription, held)
         subscriber.close()
+
+
+def _release(subscriber, subscription: str, ack_ids: list[str]) -> None:
+    """Make pulled messages available again without waiting for their ack deadline."""
+    from google.api_core import exceptions
+
+    for start in range(0, len(ack_ids), 1000):
+        request = {
+            "subscription": subscription,
+            "ack_ids": ack_ids[start : start + 1000],
+            "ack_deadline_seconds": 0,
+        }
+        try:
+            subscriber.modify_ack_deadline(request=request, timeout=10)
+        except exceptions.GoogleAPIError:
+            return  # only a courtesy: they come back by themselves once the deadline passes
 
 
 def fetch_schema(name: str) -> Schema:

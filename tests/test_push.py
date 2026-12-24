@@ -146,3 +146,11 @@ def test_unwrapped_push_leaves_out_attributes_that_are_not_valid_headers():
     )
 
     assert [k for k in headers if not k.startswith("x-goog")] == ["ok"]
+
+
+def test_unwrapped_push_copes_with_an_ordering_key_that_is_not_a_valid_header(push_endpoint):
+    event = Event(b"x", ordering_key="kurs-ż", message_id="1")
+
+    assert PushSender(push_endpoint.url, wrapped=False).send(event).acked
+
+    assert "x-goog-ordering-key" not in {k.lower() for k in push_endpoint.headers[0]}
