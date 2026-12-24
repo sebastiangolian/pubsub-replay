@@ -121,7 +121,7 @@ def _redacted(events: Iterable[Event], keys: set[str]) -> Iterator[Event]:
 def _prepared(args: argparse.Namespace, events: Iterable[Event]) -> Iterator[Event]:
     """What ``tap`` and ``record`` do to pulled events before writing them."""
     # Redaction needs the schema even with --raw, which only changes how the payload is written.
-    with_schema = pubsub.with_schemas(events, warn=lambda text: print(f"warning: {text}", file=sys.stderr))
+    with_schema = pubsub.with_schemas(events, warn=_warn)
     return _redacted(with_schema if args.redact or not args.raw else events, set(args.redact or []))
 
 
@@ -164,15 +164,20 @@ def tap(args: argparse.Namespace) -> int:
         stop = f"{args.max} message(s)" + (f" or {args.idle_timeout:g}s idle" if args.idle_timeout else "")
         print(f"Tapping {topic} via {pubsub.short_name(subscription)}; stops after {stop} or Ctrl+C.")
         events = pubsub.pull_events(
-            subscription, max_messages=args.max, ack=True, idle_timeout=args.idle_timeout
+            subscription, max_messages=args.max, ack=True, idle_timeout=args.idle_timeout, notify=_warn
         )
         try:
             prepared = _prepared(args, events)
             write_recording(out, prepared, raw=args.raw, append=args.append, written=report)
         except KeyboardInterrupt:
             pass
-    print(f"{_recorded(recorded, out)}; temporary subscription removed.")
+        finally:
+            print(_recorded(recorded, out))
     return 0
+
+
+def _warn(text: str) -> None:
+    print(f"warning: {text}", file=sys.stderr, flush=True)
 
 
 @contextmanager
@@ -237,7 +242,7 @@ def record(args: argparse.Namespace) -> int:
     subscription = _path(args, "subscriptions", args.subscription)
     _use_region(args, None if args.region else connection.subscription_topic(subscription))
     events = pubsub.pull_events(
-        subscription, max_messages=args.max, ack=args.ack, idle_timeout=args.idle_timeout
+        subscription, max_messages=args.max, ack=args.ack, idle_timeout=args.idle_timeout, notify=_warn
     )
     redacted = _prepared(args, events)
     count = write_recording(args.out, redacted, raw=args.raw, append=args.append)

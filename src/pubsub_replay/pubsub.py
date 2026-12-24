@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
@@ -100,6 +100,8 @@ def temporary_subscription(topic: str, *, filter: str = "", since: datetime | No
     The subscription is deleted on exit, even after an error or Ctrl+C. If that fails (e.g. the network
     dropped), Pub/Sub removes it anyway after one day without activity.
     """
+    from google.api_core import exceptions
+    from google.api_core.retry import Retry
     from google.cloud import pubsub_v1
 
     subscriber = pubsub_v1.SubscriberClient(client_options=client_options())
@@ -127,7 +129,11 @@ def temporary_subscription(topic: str, *, filter: str = "", since: datetime | No
         yield name
     finally:
         try:
-            subscriber.delete_subscription(request={"subscription": name})
+            subscriber.delete_subscription(
+                request={"subscription": name}, retry=Retry(timeout=10), timeout=10
+            )
+        except exceptions.NotFound:
+            pass  # somebody was faster, e.g. with ``cleanup``
         except Exception as e:  # report it, but keep the outcome of the recording
             print(
                 f"warning: could not delete {name}: {e}; it expires after one day without activity,"
@@ -188,6 +194,7 @@ def pull_events(
     ack: bool,
     idle_timeout: float | None,
     batch_size: int = 100,
+    notify: Callable[[str], None] = lambda text: None,
 ) -> Iterator[Event]:
     """Pull up to ``max_messages`` messages, stopping after ``idle_timeout`` seconds without any.
 
@@ -197,14 +204,24 @@ def pull_events(
     Without ``ack`` the messages stay in the subscription and are redelivered after their ack deadline,
     so a message seen twice in one session (same ``message_id``) is yielded once. In the end they are
     released, so that the subscription's own consumer gets them right away.
+
+    While Pub/Sub does not answer, the pull goes on trying and tells ``notify`` so.
     """
     from google.api_core import exceptions
     from google.cloud import pubsub_v1
+
+    outage = (
+        exceptions.ServiceUnavailable,
+        exceptions.InternalServerError,
+        exceptions.Aborted,
+        exceptions.Unknown,
+    )
 
     subscriber = pubsub_v1.SubscriberClient(client_options=client_options())
     seen: set[str] = set()
     held: list[str] = []  # ack ids of messages that go back to the subscription
     last_message_at = time.monotonic()
+    reachable = True
 
     def idle() -> bool:
         return idle_timeout is not None and time.monotonic() - last_message_at >= idle_timeout
@@ -218,11 +235,24 @@ def pull_events(
                         "max_messages": min(batch_size, max_messages - len(seen)),
                     },
                     timeout=max(1.0, idle_timeout) if idle_timeout is not None else 10.0,
+                    retry=None,  # the client would retry in silence
                 )
             except exceptions.DeadlineExceeded:
                 continue
+            except outage as e:
+                if reachable:
+                    notify(f"Pub/Sub does not answer, still trying: {e}")
+                reachable = False
+                try:
+                    time.sleep(1)
+                except KeyboardInterrupt:
+                    return
+                continue
             except KeyboardInterrupt:
                 return
+            if not reachable:
+                notify("Pub/Sub answers again.")
+                reachable = True
             if not response.received_messages:
                 try:
                     time.sleep(0.2)
@@ -251,7 +281,10 @@ def pull_events(
             if not ack:
                 held += ack_ids
             elif ack_ids:
-                subscriber.acknowledge(request={"subscription": subscription, "ack_ids": ack_ids})
+                with suppress(*outage):  # then they come again, and are acked as already seen
+                    subscriber.acknowledge(
+                        request={"subscription": subscription, "ack_ids": ack_ids}, timeout=10
+                    )
     finally:
         _release(subscriber, subscription, held)
         subscriber.close()
@@ -268,7 +301,7 @@ def _release(subscriber, subscription: str, ack_ids: list[str]) -> None:
             "ack_deadline_seconds": 0,
         }
         try:
-            subscriber.modify_ack_deadline(request=request, timeout=10)
+            subscriber.modify_ack_deadline(request=request, retry=None, timeout=10)
         except exceptions.GoogleAPIError:
             return  # only a courtesy: they come back by themselves once the deadline passes
 

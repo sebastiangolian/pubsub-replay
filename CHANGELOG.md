@@ -24,6 +24,8 @@
 
 ### Fixed
 
+- When Pub/Sub stopped answering, `tap` and `record` went silent. They now say so and go on once it answers.
+- A tap that ended with an error did not say how much it had recorded.
 - After `record` without `--ack`, the subscription's consumer had to wait for the ack deadline to get the messages.
 - Control characters in a message went to the terminal as they were.
 - `cleanup` did not say that it also ends taps that are still running.
