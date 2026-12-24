@@ -119,7 +119,10 @@ def _redacted(
         if any_event and (missing := keys.missing(names)):
             _warn(f"nothing was masked for --redact {', '.join(missing)}: no message had it as a key")
         if unread:
-            _warn(f"{len(unread)} message(s) have a payload that --redact cannot read; it was not masked")
+            _warn(
+                f"{len(unread)} message(s) have a payload that --redact cannot read in full;"
+                " check what is left in it"
+            )
 
 
 def _prepared(args: argparse.Namespace, events: Iterable[Event]) -> Iterator[Event]:
@@ -265,7 +268,7 @@ def record(args: argparse.Namespace) -> int:
 
 def show(args: argparse.Namespace) -> int:
     events = read_recording(args.file)
-    indexes = matching_indexes(events, args.select, dict(args.where or []))
+    indexes = matching_indexes(events, args.select, args.where or [])
     for i in indexes:
         event = events[i]
         id_ = f" id={printable(event.message_id)}" if event.message_id else ""
@@ -292,7 +295,7 @@ def replay(args: argparse.Namespace) -> int:
     plan = prepare(
         read_recording(args.file),
         select=args.select,
-        where=dict(args.where or []),
+        where=args.where or [],
         set=dict(args.set or []),
         duplicate=args.duplicate,
         shuffle=args.shuffle,

@@ -6,6 +6,7 @@ The work is done by grpcio-tools (which holds the protobuf compiler) and fastavr
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import subprocess
@@ -23,10 +24,14 @@ from .redaction import REDACTED, Keys, redact_json
 class Codec(Protocol):
     def decode(self, data: bytes) -> Any: ...
     def encode(self, value: Any) -> bytes: ...
+    @property
+    def synonyms(self) -> list[tuple[str, str]]:
+        """Pairs of quite different names that stand for the same field."""
+
     def fit(self, value: Any, keys: Keys) -> Any:
         """Replace every marker in masked JSON that the schema does not take with a value that it does.
 
-        Nothing but markers is touched, except for fields that ``keys`` name in another spelling.
+        It also masks ``keys`` in JSON inside binary fields, which only the schema can tell from text.
         """
 
     def survives(self, data: bytes) -> bool:
@@ -58,6 +63,11 @@ def redact_schema_json(codec: Codec, data: bytes, keys: Keys) -> bytes:
     It starts from JSON masked without regard to the schema. So whatever the schema looks like, a value that
     has to go is not there anymore when the schema comes in.
     """
+    keys = keys.with_synonyms(codec.synonyms)
+    written = json.loads(data)
+    opened = codec.fit(written, keys)  # nothing is masked yet, so this only looks into binary fields
+    if opened != written:
+        data = json.dumps(opened).encode()
     masked = redact_json(data, keys) or data
     value = json.loads(masked)
     fitting = codec.fit(value, keys)
@@ -109,6 +119,20 @@ class ProtobufCodec:
         except (ParseError, EncodeError, AttributeError, TypeError) as e:
             raise ValueError(f"the data does not fit the schema: {e}") from None
 
+    @cached_property
+    def synonyms(self) -> list[tuple[str, str]]:
+        """The fields with a ``json_name`` of their own."""
+        pairs = set()
+        messages, seen = [self._message.DESCRIPTOR.file.message_types_by_name.values()], set()
+        while messages:
+            for message in messages.pop():
+                if message.full_name not in seen:
+                    seen.add(message.full_name)
+                    pairs |= {(field.name, field.json_name) for field in message.fields}
+                    messages.append(message.nested_types)
+        plain = Keys(())
+        return sorted(pair for pair in pairs if not plain.same(*pair))
+
     def fit(self, value: Any, keys: Keys) -> Any:
         return self._fit(self._message.DESCRIPTOR, value, keys)
 
@@ -126,7 +150,9 @@ class ProtobufCodec:
 
     def _fit(self, message: Any, value: Any, keys: Keys) -> Any:
         """``message`` is the descriptor of the message that ``value`` holds as JSON."""
-        if message.full_name == "google.protobuf.Any":
+        if message.full_name == "google.protobuf.BytesValue":
+            return _open_base64(value, keys)
+        if message.full_name == "google.protobuf.Any" and isinstance(value, dict) and "@type" in value:
             message = self._pool.FindMessageTypeByName(value["@type"].rpartition("/")[2])
         if not isinstance(value, dict) or message.full_name.startswith("google.protobuf."):
             return value  # these have their own JSON forms, such as any object for a Struct
@@ -135,12 +161,18 @@ class ProtobufCodec:
         for name, item in value.items():
             if (field := fields.get(name)) is None:  # e.g. the @type of an Any
                 fitting[name] = item
-            elif item == REDACTED or field.name in keys or field.json_name in keys:
+            elif item == REDACTED:
                 if field.type == field.TYPE_STRING:
                     fitting[name] = [REDACTED] if _is_repeated(field) else REDACTED
                 elif _is_required(field) and field.message_type is None:
                     fitting[name] = "" if field.type == field.TYPE_BYTES else field.default_value
                 # else leave the field out: no marker fits a number
+            elif field.type == field.TYPE_BYTES:
+                fitting[name] = (
+                    [_open_base64(one, keys) for one in item]
+                    if isinstance(item, list)
+                    else _open_base64(item, keys)
+                )
             elif field.message_type is None:
                 fitting[name] = item
             elif field.message_type.GetOptions().map_entry:
@@ -155,9 +187,21 @@ class ProtobufCodec:
         if field.type == field.TYPE_STRING or not isinstance(entries, dict):
             return entries
         kept = {key: item for key, item in entries.items() if item != REDACTED}
+        if field.type == field.TYPE_BYTES:
+            return {key: _open_base64(item, keys) for key, item in kept.items()}
         if field.message_type is None:
             return kept
         return {key: self._fit(field.message_type, item, keys) for key, item in kept.items()}
+
+
+def _open_base64(text: Any, keys: Keys) -> Any:
+    """Mask ``keys`` in a protobuf ``bytes`` field that holds JSON."""
+    if not isinstance(text, str):
+        return text
+    # JSON may use either alphabet and leave out the padding.
+    data = base64.urlsafe_b64decode(text.replace("+", "-").replace("/", "_") + "=" * (-len(text) % 4))
+    masked = redact_json(data, keys)
+    return text if masked in (None, data) else base64.b64encode(masked or b"").decode()
 
 
 def _is_repeated(field: Any) -> bool:
@@ -197,8 +241,12 @@ class AvroCodec:
             raise ValueError(f"cannot read the Avro schema: {e}") from None
 
     def decode(self, data: bytes) -> Any:
+        native = self._read(data)
         text = io.StringIO()
-        self._fastavro.json_writer(text, self._schema, [self._read(data)])
+        try:
+            self._fastavro.json_writer(text, self._schema, [native])
+        except Exception as e:  # fastavro cannot write some schemas that refer to themselves
+            raise ValueError(f"the payload has no JSON form: {type(e).__name__}: {e}") from None
         return json.loads(text.getvalue(), parse_constant=str)  # NaN is not JSON, "NaN" is
 
     def encode(self, value: Any) -> bytes:
@@ -207,8 +255,10 @@ class AvroCodec:
         except Exception as e:  # fastavro lets all kinds of errors through for data of the wrong shape
             raise ValueError(f"the data does not fit the schema: {type(e).__name__}: {e}") from None
 
+    synonyms: list[tuple[str, str]] = []
+
     def fit(self, value: Any, keys: Keys) -> Any:
-        return self._fit(self._schema, value)
+        return self._fit(self._schema, value, keys)
 
     def survives(self, data: bytes) -> bool:
         # The bytes have to match, because values alone do not tell which type of a union they are.
@@ -269,23 +319,31 @@ class AvroCodec:
             return [self._named[schema]]
         return [schema]
 
-    def _fit(self, schema: Any, value: Any) -> Any:
+    def _fit(self, schema: Any, value: Any, keys: Keys) -> Any:
         if value == REDACTED:
             return self._blank(schema)
         if isinstance(schema, list):
             if isinstance(value, dict):  # the name of the type, and the value
                 named = {self._name(branch): branch for branch in self._branches(schema)}
-                return {k: self._fit(named[k], item) if k in named else item for k, item in value.items()}
+                return {
+                    k: self._fit(named[k], item, keys) if k in named else item for k, item in value.items()
+                }
             return value
         [branch] = self._branches(schema)
         kind = _kind(branch)
         if kind == "record" and isinstance(value, dict):
             types = {field["name"]: field["type"] for field in branch["fields"]}
-            return {k: self._fit(types[k], item) if k in types else item for k, item in value.items()}
+            return {k: self._fit(types[k], item, keys) if k in types else item for k, item in value.items()}
         if kind == "map" and isinstance(value, dict):
-            return {k: self._fit(branch["values"], item) for k, item in value.items()}
+            return {k: self._fit(branch["values"], item, keys) for k, item in value.items()}
         if kind == "array" and isinstance(value, list):
-            return [self._fit(branch["items"], item) for item in value]
+            return [self._fit(branch["items"], item, keys) for item in value]
+        if kind in ("bytes", "fixed") and isinstance(value, str):  # each character stands for a byte
+            data = value.encode("latin-1")
+            masked = redact_json(data, keys)
+            if masked is None or masked == data:
+                return value
+            return self._blank(branch) if kind == "fixed" else masked.decode("latin-1")
         return value
 
     def _blank(self, schema: Any) -> Any:

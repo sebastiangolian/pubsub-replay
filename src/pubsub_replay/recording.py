@@ -330,7 +330,8 @@ def redact_event(
         try:
             redacted = redact_schema_json(schema.codec, event.data, names)
         except Exception:  # it does not fit the schema, so mask it as any other JSON
-            pass
+            unread(event)
+            redacted = redact_json(event.data, names.with_synonyms(schema.codec.synonyms)) or redacted
     return replace(event, data=redacted)
 
 

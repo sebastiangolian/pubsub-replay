@@ -21,12 +21,32 @@ class Keys(frozenset[str]):
 
     def __init__(self, names: Iterable[str]):
         self.found: set[str] = set()  # those asked for with success so far
+        self._same_as: dict[str, set[str]] = {}
 
     def __contains__(self, name: object) -> bool:
         if not isinstance(name, str) or not super().__contains__(plain := _plain(name)):
             return False
-        self.found.add(plain)
+        self.found |= {plain, *self._same_as.get(plain, ())}
         return True
+
+    @staticmethod
+    def same(a: str, b: str) -> bool:
+        return _plain(a) == _plain(b)
+
+    def with_synonyms(self, pairs: Iterable[tuple[str, str]]) -> Keys:
+        """Also take the second name of a pair for the first and the other way round."""
+        same_as: dict[str, set[str]] = {}
+        for pair in pairs:
+            a, b = map(_plain, pair)
+            for name, other in ((a, b), (b, a)):
+                if frozenset.__contains__(self, name):
+                    same_as.setdefault(other, set()).add(name)
+        if not same_as:
+            return self
+        keys = Keys([*self, *same_as])
+        keys.found = self.found
+        keys._same_as = same_as
+        return keys
 
     def missing(self, names: Iterable[str]) -> list[str]:
         """Which of ``names`` never came up."""
