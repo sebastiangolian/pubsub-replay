@@ -141,3 +141,21 @@ def test_the_fixture_finds_the_recording_next_to_the_test(pytester):
     )
 
     pytester.runpytest_subprocess().assert_outcomes(passed=1)
+
+
+def test_replay_to_a_url_with_the_path_apart(push_endpoint):
+    base = push_endpoint.url.removesuffix("/pubsub/push")
+
+    assert replay_events([Event(b"x")], base, "/pubsub/push")[0].acked
+    assert replay_events([Event(b"x")], base + "/", "pubsub/push")[0].acked
+
+    assert push_endpoint.paths == ["/pubsub/push", "/pubsub/push"]
+
+
+def test_a_redirect_of_the_app_is_a_nack():
+    consumer = Consumer()
+
+    [delivery] = replay_events([Event(b"x")], starlette_client(consumer), "/push/")
+
+    assert (delivery.acked, delivery.status) == (False, 307)
+    assert consumer.bodies == []

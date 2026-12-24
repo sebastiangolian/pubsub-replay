@@ -7,20 +7,22 @@ import json
 from dataclasses import replace
 from typing import Any
 
-from .recording import Event, decode_payload, event_payload
+from .recording import Event, decode_payload, event_payload, load_exact
 
 TEXT_FIELDS = ("message_id", "ordering_key", "publish_time")
 
 
 def parse_assignment(text: str) -> tuple[str, Any]:
-    """Read ``PATH=VALUE``. The value is JSON if it can be read as such, otherwise a string."""
+    """Read ``PATH=VALUE``. For ``data`` the value is JSON if it can be read as such; all else is text."""
     path, separator, value = text.partition("=")
     if not separator or not path:
         raise ValueError(f"expected PATH=VALUE, got {text!r}")
     _check_path(path)
+    if path.partition(".")[0] != "data":
+        return path, value
     try:
-        return path, json.loads(value)
-    except ValueError:
+        return path, load_exact(value)
+    except (ValueError, RecursionError):
         return path, value
 
 

@@ -12,7 +12,7 @@ from typing import Any
 
 from . import __version__, commands
 from .edit import parse_assignment
-from .push import DEFAULT_SUBSCRIPTION, parse_header
+from .push import parse_header
 
 
 def positive_int(text: str) -> int:
@@ -164,9 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
     target.add_argument("--topic", help="publish to this topic (name or full path)")
     target.add_argument("--push", metavar="URL", help="POST push envelopes to this endpoint")
     replay.add_argument("--project", help="GCP project id for --topic (default: $GOOGLE_CLOUD_PROJECT)")
-    replay.add_argument(
-        "--subscription", default=DEFAULT_SUBSCRIPTION, help="subscription name in push envelopes"
-    )
+    replay.add_argument("--subscription", metavar="NAME", help="subscription name in push envelopes")
     replay.add_argument(
         "--select", metavar="0,2-4,7-", help="replay only these messages (numbered as in `show`)"
     )

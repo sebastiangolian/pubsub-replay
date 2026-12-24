@@ -285,6 +285,9 @@ def test_tap_since_brings_back_older_messages_of_a_topic_that_retains_them(tmp_p
     )
     assert json.loads(recording.read_text())["data"] == "old"
 
+    as_long_as_retained = ["--since", "1h", "--max", "1", "--idle-timeout", "10", "--overwrite"]
+    assert main(["tap", topic, "-o", str(recording), *as_long_as_retained]) == 0
+
     assert main(["tap", topic, "--since", "2h"]) == 1
     assert "retains messages only for 1:00:00" in capsys.readouterr().err
     assert main(["tap", plain_topic, "--since", "5m"]) == 1

@@ -16,7 +16,7 @@ from http.client import HTTPException
 from typing import Any
 
 from . import __version__
-from .recording import Event
+from .recording import Event, event_payload
 from .replay import Answer
 
 DEFAULT_SUBSCRIPTION = "projects/local/subscriptions/pubsub-replay"
@@ -68,7 +68,28 @@ def unwrapped_headers(event: Event, subscription: str = DEFAULT_SUBSCRIPTION) ->
     headers["x-goog-pubsub-publish-time"] = message["publishTime"]
     if event.ordering_key:
         headers["x-goog-ordering-key"] = event.ordering_key
-    return {k: v for k, v in headers.items() if _HEADER_NAME.fullmatch(k) and _is_header_value(v)}
+    return {
+        k: v
+        for k, v in headers.items()
+        if _HEADER_NAME.fullmatch(k) and _is_header_value(v) and k.lower() not in _TRANSPORT_HEADERS
+    }
+
+
+# An attribute with one of these names would break the request itself.
+_TRANSPORT_HEADERS = {
+    "connection",
+    "content-length",
+    "expect",
+    "host",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+}
+
+
+def payload_content_type(event: Event) -> str:
+    return "application/json" if event_payload(event, raw=False)[0] == "json" else "application/octet-stream"
 
 
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
@@ -91,6 +112,10 @@ def parse_header(text: str) -> tuple[str, str]:
     if not colon or not _HEADER_NAME.fullmatch(name) or not _is_header_value(value):
         raise ValueError(f"expected a header like 'Name: value', got {text!r}")
     return name, value.strip()
+
+
+def _is_local(host: str) -> bool:
+    return host == "localhost" or host.endswith(".localhost") or host == "::1" or host.startswith("127.")
 
 
 class PushSender:
@@ -120,22 +145,36 @@ class PushSender:
         self.number_attempts = number_attempts
         self.wrapped = wrapped
         self._address = (parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
-        self._opener = urllib.request.build_opener(_NoRedirects)
+        # A proxy from the environment is of no use for a consumer on this machine.
+        self._proxied = not _is_local(parts.hostname) and self._has_proxy(parts)
+        handlers: list[Any] = [_NoRedirects()]
+        if not self._proxied:
+            handlers.append(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(*handlers)
+
+    @staticmethod
+    def _has_proxy(parts: urllib.parse.SplitResult) -> bool:
+        proxies = urllib.request.getproxies()
+        return parts.scheme in proxies and not urllib.request.proxy_bypass(parts.netloc)
 
     def check(self) -> None:
         """Fail early when nothing listens at the endpoint, instead of a nack for every message."""
+        if self._proxied:
+            return  # only the proxy may be able to reach it
         try:
             socket.create_connection(self._address, timeout=5).close()
         except OSError as e:
             raise ConnectionError(f"cannot connect to {self.url}: {e}") from e
 
     def send(self, event: Event, attempt: int = 1) -> Answer:
-        headers = {"Content-Type": "application/json", "User-Agent": f"pubsub-replay/{__version__}"}
+        headers = {"User-Agent": f"pubsub-replay/{__version__}"}
         if self.wrapped:
             envelope = push_envelope(event, self.subscription, attempt if self.number_attempts else None)
             body = json.dumps(envelope).encode("utf-8")
+            headers["Content-Type"] = "application/json"
         else:
             body = event.data
+            headers["Content-Type"] = payload_content_type(event)
             headers |= unwrapped_headers(event, self.subscription)
         request = urllib.request.Request(self.url, data=body, method="POST", headers=headers | self.headers)
         try:

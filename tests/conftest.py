@@ -19,12 +19,14 @@ def push_endpoint():
         seconds = 0.0
         requests: list[dict] = []
         bodies: list[bytes] = []
+        paths: list[str] = []
         headers: list[dict] = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
             Endpoint.bodies.append(body)
+            Endpoint.paths.append(self.path)
             Endpoint.requests.append(json.loads(body) if body.startswith(b"{") else {})
             Endpoint.headers.append(dict(self.headers))
             time.sleep(Endpoint.seconds)

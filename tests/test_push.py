@@ -154,3 +154,43 @@ def test_unwrapped_push_copes_with_an_ordering_key_that_is_not_a_valid_header(pu
     assert PushSender(push_endpoint.url, wrapped=False).send(event).acked
 
     assert "x-goog-ordering-key" not in {k.lower() for k in push_endpoint.headers[0]}
+
+
+def test_unwrapped_push_leaves_out_attributes_that_would_break_the_request(push_endpoint):
+    event = Event(b'{"abc": 1}', {"content-length": "5", "Host": "evil", "transfer-encoding": "chunked"})
+
+    assert PushSender(push_endpoint.url, wrapped=False).send(event).acked
+
+    assert push_endpoint.bodies == [b'{"abc": 1}']
+    assert push_endpoint.headers[0]["Host"].startswith("127.0.0.1")
+
+
+@pytest.mark.parametrize(
+    ("data", "content_type"), [(b'{"a": 1}', "application/json"), (b"\x0a\x02u1", "application/octet-stream")]
+)
+def test_unwrapped_push_says_what_the_payload_is(push_endpoint, data, content_type):
+    PushSender(push_endpoint.url, wrapped=False).send(Event(data))
+
+    assert push_endpoint.headers[0]["Content-Type"] == content_type
+
+
+def test_a_proxy_is_not_used_for_this_machine(push_endpoint, monkeypatch):
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.delenv("no_proxy", raising=False)
+
+    sender = PushSender(push_endpoint.url)
+    sender.check()
+
+    assert sender.send(Event(b"x")).acked
+
+
+def test_a_proxy_is_used_for_other_hosts(push_endpoint, monkeypatch):
+    monkeypatch.setenv("http_proxy", push_endpoint.url.removesuffix("/pubsub/push"))
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setattr("urllib.request.proxy_bypass", lambda host: False)
+
+    sender = PushSender("http://consumer.invalid/push")
+    sender.check()
+
+    assert sender.send(Event(b"x")).acked
+    assert push_endpoint.paths == ["http://consumer.invalid/push"]

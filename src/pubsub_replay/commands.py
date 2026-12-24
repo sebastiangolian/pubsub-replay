@@ -17,7 +17,7 @@ from textwrap import indent
 
 from . import connection, publish, pubsub
 from .api import prepare
-from .push import PushSender
+from .push import DEFAULT_SUBSCRIPTION, PushSender
 from .recording import (
     Event,
     check_output,
@@ -156,7 +156,9 @@ def tap(args: argparse.Namespace) -> int:
         _stop_on_termination(),
         pubsub.temporary_subscription(topic, filter=args.filter, since=args.since) as subscription,
     ):
-        stop = f"{args.max} message(s)" + (f" or {args.idle_timeout:g}s idle" if args.idle_timeout else "")
+        stop = f"{args.max} message(s)" + (
+            f" or {args.idle_timeout:g}s idle" if args.idle_timeout is not None else ""
+        )
         print(f"Tapping {topic} via {pubsub.short_name(subscription)}; stops after {stop} or Ctrl+C.")
         events = pubsub.pull_events(
             subscription, max_messages=args.max, ack=True, idle_timeout=args.idle_timeout, notify=_warn
@@ -288,7 +290,7 @@ def replay(args: argparse.Namespace) -> int:
 def _refuse_push_options(args: argparse.Namespace) -> None:
     names = [
         *("attempts", "min_backoff", "max_backoff", "ack_deadline"),
-        *("concurrency", "header", "no_wrapper", "dead_letter"),
+        *("concurrency", "header", "no_wrapper", "dead_letter", "subscription"),
     ]
     used = [f"--{name.replace('_', '-')}" for name in names if getattr(args, name) is not None]
     if used:
@@ -333,10 +335,12 @@ def _replay_to_push(args: argparse.Namespace, plan: list[Event]) -> int:
     """Deliver ``plan`` and sum it up; the exit code is 1 when a message was not acked in the end."""
     min_backoff = 1.0 if args.min_backoff is None else args.min_backoff
     max_backoff = max(60.0, min_backoff) if args.max_backoff is None else args.max_backoff
+    if args.min_backoff is None:
+        min_backoff = min(min_backoff, max_backoff)
     retry = RetryPolicy(args.attempts or 1, min_backoff, max_backoff)
     sender = PushSender(
         args.push,
-        subscription=args.subscription,
+        subscription=args.subscription or DEFAULT_SUBSCRIPTION,
         ack_deadline=10.0 if args.ack_deadline is None else args.ack_deadline,
         headers=dict(args.header or []),
         number_attempts=retry.attempts > 1,
@@ -345,19 +349,20 @@ def _replay_to_push(args: argparse.Namespace, plan: list[Event]) -> int:
     if args.dead_letter:
         check_output(args.dead_letter)
     sender.check()
-    acked, deliveries = 0, 0
-    failed: list[int] = []
+    deliveries = 0
+    acked: set[int] = set()
+    failed: set[int] = set()
 
     def report(delivery: Delivery) -> None:
-        nonlocal acked, deliveries
+        nonlocal deliveries
         deliveries += 1
         result = f"{delivery.answer.text} ({'ack' if delivery.answer.acked else 'nack'})"
         if retry.attempts > 1:
             result += f", attempt {delivery.attempt} of {retry.attempts}"
         if delivery.answer.acked:
-            acked += 1
+            acked.add(delivery.index)
         elif delivery.retry_in is None:
-            failed.append(delivery.index)
+            failed.add(delivery.index)
         else:
             result += f", next in {delivery.retry_in:g} s"
         print(_line(delivery.index, plan, f"{result} [{delivery.seconds * 1000:.0f} ms]"), flush=True)
@@ -365,14 +370,15 @@ def _replay_to_push(args: argparse.Namespace, plan: list[Event]) -> int:
     try:
         deliver(plan, sender, retry=retry, concurrency=args.concurrency or 1, delay=args.delay, report=report)
     finally:
-        unfinished = len(plan) - acked - len(failed)
+        unfinished = len(plan) - len(acked) - len(failed)
         print(
-            f"{len(plan)} message(s): {acked} acked, {len(failed)} not acked"
+            f"{len(plan)} message(s): {len(acked)} acked, {len(failed)} not acked"
             + (f", {unfinished} unfinished" if unfinished else "")
             + f"; {deliveries} delivery attempt(s)"
         )
-        if args.dead_letter and failed:
-            once = {plan[i].message_id: plan[i] for i in sorted(failed)}  # duplicates share the id
+        if args.dead_letter and len(acked) < len(plan):
+            # After Ctrl+C also what was not finished. The copies made by --duplicate are the same object.
+            once = {id(event): event for i, event in enumerate(plan) if i not in acked}
             write_recording(args.dead_letter, once.values())
             print(f"Wrote {len(once)} message(s) that were not acked to {args.dead_letter}")
     return 1 if failed else 0
