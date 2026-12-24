@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
-from .edit import matching_indexes, set_value
+from .edit import Conditions, matching_indexes, set_value
 from .push import (
     ACK_STATUSES,
     DEFAULT_SUBSCRIPTION,
@@ -102,7 +102,7 @@ def replay_events(
     plan = prepare(
         events,
         select=select,
-        where=where,
+        where=where or {},
         set=set,
         duplicate=duplicate,
         shuffle=shuffle,
@@ -130,7 +130,7 @@ def prepare(
     events: list[Event],
     *,
     select: str | None = None,
-    where: Mapping[str, Any] | None = None,
+    where: Conditions = (),
     set: Mapping[str, Any] | None = None,
     duplicate: int = 1,
     shuffle: bool = False,
@@ -140,7 +140,8 @@ def prepare(
     """Select, change and repeat events: the part of a replay that comes before sending."""
     indexes = matching_indexes(events, select, where)
     if where and not indexes:  # a test that delivers nothing would pass
-        raise ValueError(f"no message has {', '.join(f'{path}={value}' for path, value in where.items())}")
+        conditions = where.items() if isinstance(where, Mapping) else where
+        raise ValueError(f"no message has {', '.join(f'{path}={value}' for path, value in conditions)}")
     chosen = []
     for event in (events[i] for i in indexes):
         for path, value in (set or {}).items():

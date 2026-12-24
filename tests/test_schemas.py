@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 
@@ -8,6 +9,7 @@ from google.api_core.exceptions import PermissionDenied
 from pubsub_replay import schemas
 from pubsub_replay.pubsub import SchemaLookup, with_schemas
 from pubsub_replay.recording import Event, read_recording, redact_event, write_recording
+from pubsub_replay.redaction import Keys
 from pubsub_replay.schemas import REDACTED, Schema
 
 PROTO = Schema(
@@ -487,6 +489,13 @@ def record(**fields):
 
 
 HIDDEN = '{"email": "SECRET"}'
+
+
+def in_base64(text):
+    return base64.b64encode(text.encode()).decode()
+
+
+MASKED = in_base64(f'{{"email":"{REDACTED}"}}')
 ANY = """import "google/protobuf/any.proto";
     message M { message I { string note = 1; } google.protobuf.Any p = 1; }"""
 USER = {"type": "record", "name": "V", "fields": [{"name": "email", "type": "string"}]}
@@ -538,6 +547,36 @@ USER = {"type": "record", "name": "V", "fields": [{"name": "email", "type": "str
             {"p": {"@type": "type.googleapis.com/M.I", "note": HIDDEN}},
             {"p": {"@type": "type.googleapis.com/M.I", "note": f'{{"email":"{REDACTED}"}}'}},
         ),
+        (  # bytes are not text, whatever the encoding of JSON makes them look like
+            "avro",
+            record(blob="bytes"),
+            {"blob": '{"email":"SECRET","city":"Łódź"}'.encode().decode("latin-1")},
+            {"blob": '{"email":"***REDACTED***","city":"\\u0141\\u00f3d\\u017a"}'},
+        ),
+        (
+            "avro",
+            record(blob=["null", "bytes"]),
+            {"blob": {"bytes": '{"é-mail":"SECRET","email":"SECRET"}'.encode().decode("latin-1")}},
+            {"blob": {"bytes": '{"\\u00e9-mail":"***REDACTED***","email":"***REDACTED***"}'}},
+        ),
+        (
+            "protobuf",
+            "message M { bytes blob = 1; repeated bytes l = 2; map<string, bytes> m = 3; bytes other = 4; }",
+            {
+                "blob": in_base64(HIDDEN),
+                "l": [in_base64(HIDDEN)],
+                "m": {"k": in_base64(HIDDEN)},
+                "other": "AP8=",
+            },
+            {"blob": MASKED, "l": [MASKED], "m": {"k": MASKED}, "other": "AP8="},
+        ),
+        (  # an empty Any
+            "protobuf",
+            'import "google/protobuf/any.proto";'
+            ' message M { google.protobuf.Any p = 1; string email = 2 [json_name = "mail"]; }',
+            {"p": {}, "mail": "SECRET"},
+            {"p": {}, "mail": REDACTED},
+        ),
         (  # a message that looks like a list, as it has something called add
             "protobuf",
             "message M { message O { int32 add = 1; } O op = 1; int32 email = 2; }",
@@ -552,8 +591,8 @@ def test_nothing_to_mask_gets_past_a_schema(type, definition, message, expected)
     schema = Schema("s", type, definition if type == "protobuf" else json.dumps(definition))
     packed = schema.codec.encode(message)
 
-    assert redacted_json(message, {"email"}, schema) == expected
-    binary = redact_event(Event(packed, schema=schema), {"email"})
+    assert redacted_json(message, {"email", "é-mail"}, schema) == expected
+    binary = redact_event(Event(packed, schema=schema), {"email", "é-mail"})
     assert binary == Event(schema.codec.encode(expected), schema=schema)
 
 
@@ -583,3 +622,45 @@ def test_a_schema_may_come_after_its_messages(tmp_path):
 
     assert [event.message_id for event in events] == ["1", "2"]
     assert events[0].data == PROTO.codec.encode({"user_id": "u1"})
+
+
+def test_json_that_does_not_fit_is_reported_and_masked_by_both_names_of_a_field():
+    definition = """
+    syntax = "proto2";
+    message A {
+      required B b = 1;
+      optional string user_email = 2 [json_name = "mail"];
+      message B { required int64 n = 1; }
+    }
+    """
+    schema = Schema("s", "protobuf", definition)
+    unread = []
+    event = json_encoded({"b": {"n": 1}, "mail": "SECRET"}, schema)
+
+    redacted = redact_event(event, {"b", "user_email"}, unread.append, lambda event: schema)
+
+    assert json.loads(redacted.data) == {"b": REDACTED, "mail": REDACTED}
+    assert unread == [event]
+
+
+def test_a_key_that_was_found_by_its_other_name_is_not_missing():
+    schema = Schema(
+        "s", "protobuf", 'syntax = "proto3"; message A { string email = 1 [json_name = "mail"]; }'
+    )
+    keys = Keys(["email", "phone"])
+
+    redact_event(json_encoded({"mail": "SECRET"}, schema), keys, json_schema=lambda event: schema)
+
+    assert keys.missing(["email", "phone"]) == ["phone"]
+
+
+def test_an_avro_schema_that_refers_to_itself_is_kept_as_base64():
+    kids = {"name": "kids", "type": {"type": "array", "items": "Node"}}
+    schema = Schema("s", "avro", json.dumps({"type": "record", "name": "Node", "fields": [kids]}))
+    warnings = []
+    event = Event(b"\x02\x00\x00", {"googclient_schemaencoding": "BINARY", "googclient_schemaname": "s"})
+
+    [result] = with_schemas([event], SchemaLookup(lambda name: schema), warn=warnings.append)
+
+    assert result == event
+    assert "is kept as base64: the payload has no JSON form" in warnings[0]

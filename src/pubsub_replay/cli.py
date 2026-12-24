@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, commands
-from .edit import parse_assignment
+from .edit import parse_assignment, parse_condition
 from .push import parse_header
 
 
@@ -67,6 +67,13 @@ def assignment(text: str) -> tuple[str, Any]:
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
+def condition(text: str) -> tuple[str, str]:
+    try:
+        return parse_condition(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 def header(text: str) -> tuple[str, str]:
     try:
         return parse_header(text)
@@ -78,7 +85,7 @@ def _add_where_option(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--where",
         action="append",
-        type=assignment,
+        type=condition,
         metavar="PATH=VALUE",
         help="only messages with this value, e.g. attributes.event=created or data.user.id=7"
         " (repeatable: all have to match)",

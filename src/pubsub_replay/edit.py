@@ -3,27 +3,35 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from typing import Any
 
 from .recording import Event, decode_payload, event_payload, load_exact, selected_indexes
+
+Conditions = Mapping[str, Any] | Iterable[tuple[str, Any]]
 
 TEXT_FIELDS = ("message_id", "ordering_key", "publish_time")
 
 
 def parse_assignment(text: str) -> tuple[str, Any]:
     """Read ``PATH=VALUE``. For ``data`` the value is JSON if it can be read as such; all else is text."""
-    path, separator, value = text.partition("=")
-    if not separator or not path:
-        raise ValueError(f"expected PATH=VALUE, got {text!r}")
-    _check_path(path)
+    path, value = parse_condition(text)
     if path.partition(".")[0] != "data":
         return path, value
     try:
         return path, load_exact(value)
     except (ValueError, RecursionError):
         return path, value
+
+
+def parse_condition(text: str) -> tuple[str, str]:
+    """Read ``PATH=VALUE`` and leave the value as it is: ``1.10`` may be a number or the text of a version."""
+    path, separator, value = text.partition("=")
+    if not separator or not path:
+        raise ValueError(f"expected PATH=VALUE, got {text!r}")
+    _check_path(path)
+    return path, value
 
 
 def set_value(event: Event, path: str, value: Any) -> Event:
@@ -49,11 +57,9 @@ def set_value(event: Event, path: str, value: Any) -> Event:
     return replace(event, data=decode_payload("text" if isinstance(value, str) else "json", value))
 
 
-def matching_indexes(
-    events: list[Event], select: str | None = None, where: Mapping[str, Any] | None = None
-) -> list[int]:
-    """The messages picked by number that also have all the values in ``where``, a mapping of paths."""
-    conditions = (where or {}).items()
+def matching_indexes(events: list[Event], select: str | None = None, where: Conditions = ()) -> list[int]:
+    """The messages picked by number that also have all the values in ``where``, by their paths."""
+    conditions = list(where.items() if isinstance(where, Mapping) else where)
     for path, _ in conditions:
         _check_path(path)
     return [
@@ -64,7 +70,7 @@ def matching_indexes(
 
 
 def has_value(event: Event, path: str, value: Any) -> bool:
-    """Whether the value at ``path``, as in ``set_value``, is ``value``. Numbers also match their text."""
+    """Whether the value at ``path``, as in ``set_value``, is ``value``. Text matches what is written so."""
     field, _, rest = path.partition(".")
     actual: Any
     if field in TEXT_FIELDS:
@@ -84,9 +90,15 @@ def has_value(event: Event, path: str, value: Any) -> bool:
                 actual = actual[key]
             else:
                 return False
-    if isinstance(actual, bool) or isinstance(value, bool):  # to Python, 1 is the same as true
-        return _to_text(actual) == _to_text(value)
-    return actual == value or _to_text(actual) == _to_text(value)
+    if _to_text(actual) == _to_text(value):
+        return True
+    if isinstance(value, str):
+        try:
+            value = load_exact(value)
+        except (ValueError, RecursionError):
+            return False
+    # To Python, 1 is the same as true.
+    return isinstance(actual, bool) == isinstance(value, bool) and actual == value
 
 
 def _check_path(path: str) -> None:

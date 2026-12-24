@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from pubsub_replay.edit import has_value, matching_indexes, parse_assignment, set_value
+from pubsub_replay.edit import has_value, matching_indexes, parse_assignment, parse_condition, set_value
 from pubsub_replay.recording import Event
 from pubsub_replay.schemas import Schema
 
@@ -118,7 +118,7 @@ EVENTS = [
     ],
 )
 def test_where_finds_messages_by_a_value(condition, expected):
-    assert matching_indexes(EVENTS, where=dict([parse_assignment(condition)])) == expected
+    assert matching_indexes(EVENTS, where=[parse_condition(condition)]) == expected
 
 
 def test_where_and_select_have_to_match_both():
@@ -132,3 +132,16 @@ def test_where_reads_a_payload_with_a_schema():
     schema = Schema("s", "protobuf", 'syntax = "proto3"; message A { int64 id = 1; }')
 
     assert has_value(Event(schema.codec.encode({"id": 7}), schema=schema), "data.id", 7)
+
+
+@pytest.mark.parametrize("text", ["1.10", "1e3", "007", "true", "null"])
+def test_where_finds_text_that_looks_like_something_else(text):
+    events = [Event(json.dumps({"version": text}).encode())]
+
+    assert matching_indexes(events, where=[parse_condition(f"data.version={text}")]) == [0]
+
+
+def test_two_conditions_on_one_place_have_to_match_both():
+    events = [Event(b'{"a": 1}'), Event(b'{"a": 2}')]
+
+    assert matching_indexes(events, where=[("data.a", "1"), ("data.a", "2")]) == []

@@ -141,7 +141,7 @@ def deliver(
         report(delivery)
 
     pool = _InThisThread() if concurrency == 1 else ThreadPoolExecutor(max_workers=concurrency)
-    with pool, _finishing(running, finish):
+    with _finishing(running, finish), pool:
         while ready or waiting or running:
             now = time.monotonic()
             while waiting and waiting[0][0] <= now:
@@ -165,11 +165,14 @@ def deliver(
 
 @contextmanager
 def _finishing(running: dict[Future, int], finish: Callable[[Future], None]) -> Iterator[None]:
-    """After Ctrl+C the consumer still answers what it has already been sent, so take these answers in."""
+    """Take in the answers that came while the pool shut down after Ctrl+C.
+
+    It waits for what was already sent, unless Ctrl+C is pressed again.
+    """
     try:
         yield
     except KeyboardInterrupt:
-        for future in wait(running).done:
+        for future in [future for future in running if future.done()]:
             if future.exception() is None:
                 finish(future)
         raise
