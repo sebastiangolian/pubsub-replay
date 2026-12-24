@@ -11,6 +11,7 @@ import json
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -230,4 +231,4 @@ class AvroCodec:
         return {"boolean": False, "bytes": b"", "array": [], "map": {}}.get(kind, 0)
 
 
-CODECS: dict[str, type[Codec]] = {"protobuf": ProtobufCodec, "avro": AvroCodec}
+CODECS: dict[str, Callable[[str], Codec]] = {"protobuf": ProtobufCodec, "avro": AvroCodec}

@@ -30,9 +30,10 @@ test-emulator: setup ## Run all tests, on a running emulator or on one started j
 	if [ -n "$$started" ]; then $(MAKE) --no-print-directory emulator-down; fi; \
 	exit $$result
 
-lint: setup ## Check style and common bugs
+lint: setup ## Check style, common bugs and types
 	$(VENV)/bin/ruff check src tests
 	$(VENV)/bin/ruff format --check src tests
+	$(VENV)/bin/mypy
 
 format: setup ## Fix style
 	$(VENV)/bin/ruff check --fix src tests

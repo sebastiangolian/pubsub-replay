@@ -13,6 +13,7 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 from http.client import HTTPException
+from typing import Any
 
 from . import __version__
 from .recording import Event
@@ -49,7 +50,7 @@ def push_envelope(
     }
     if event.ordering_key:
         message["orderingKey"] = event.ordering_key
-    envelope = {"message": message, "subscription": subscription}
+    envelope: dict[str, Any] = {"message": message, "subscription": subscription}
     if delivery_attempt is not None:
         envelope["deliveryAttempt"] = delivery_attempt
     return envelope

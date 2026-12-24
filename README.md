@@ -217,7 +217,7 @@ the topic's policy and switch to that endpoint on their own, and say so. Reading
 ```bash
 make setup            # .venv with the package and dev tools (PYTHON=... to choose the interpreter)
 make test             # unit tests
-make lint             # ruff
+make lint             # ruff and mypy
 make test-emulator    # all tests, end-to-end ones included; starts the emulator in Docker if none is running
 make emulator-up      # keep an emulator running on localhost:8085; stop it with make emulator-down
 ```

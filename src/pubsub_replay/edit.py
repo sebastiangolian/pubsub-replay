@@ -33,7 +33,8 @@ def set_value(event: Event, path: str, value: Any) -> Event:
     _check_path(path)
     field, _, rest = path.partition(".")
     if field in TEXT_FIELDS:
-        return replace(event, **{field: _to_text(value)})
+        text: dict[str, Any] = {field: _to_text(value)}
+        return replace(event, **text)
     if field == "attributes":
         return replace(event, attributes={**event.attributes, rest: _to_text(value)})
     if rest:

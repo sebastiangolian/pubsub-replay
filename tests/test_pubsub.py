@@ -6,7 +6,7 @@ from google.api_core import exceptions
 from google.auth import exceptions as auth_exceptions
 from google.cloud import pubsub_v1
 
-from pubsub_replay import pubsub
+from pubsub_replay import connection, publish
 from pubsub_replay.recording import Event
 
 TOPIC = "projects/p/topics/t"
@@ -14,7 +14,7 @@ TOPIC = "projects/p/topics/t"
 
 @pytest.fixture(autouse=True)
 def global_endpoint(monkeypatch):
-    monkeypatch.setattr(pubsub, "_api_endpoint", None)
+    monkeypatch.setattr(connection, "_api_endpoint", None)
 
 
 class FakePublisher:
@@ -56,11 +56,11 @@ def topic_with_policy(enforce: bool, regions: list[str]):
 
 
 def test_use_region_points_new_clients_at_the_regional_endpoint():
-    pubsub.use_region("europe-west3")
-    assert pubsub._client_options() == {"api_endpoint": "europe-west3-pubsub.googleapis.com:443"}
+    connection.use_region("europe-west3")
+    assert connection.client_options() == {"api_endpoint": "europe-west3-pubsub.googleapis.com:443"}
 
-    pubsub.use_region(None)
-    assert pubsub._client_options() is None
+    connection.use_region(None)
+    assert connection.client_options() is None
 
 
 @pytest.mark.parametrize(
@@ -76,13 +76,13 @@ def test_use_region_points_new_clients_at_the_regional_endpoint():
 def test_required_region_follows_the_topic_storage_policy(fake_publisher, topic, expected):
     fake_publisher.topic = topic
 
-    assert pubsub.required_region(TOPIC) == expected
+    assert connection.required_region(TOPIC) == expected
 
 
 def test_publishable_attributes_leave_out_reserved_keys():
     attributes = {"event": "x", "googclient_schemaname": "s", "googclient_schemaencoding": "BINARY"}
 
-    assert pubsub.publishable_attributes(attributes) == (
+    assert publish.publishable_attributes(attributes) == (
         {"event": "x"},
         ["googclient_schemaencoding", "googclient_schemaname"],
     )
@@ -103,10 +103,10 @@ def requests(monkeypatch, fake_publisher):
 
 
 def test_topic_publisher_sends_publishable_attributes_through_the_chosen_endpoint(fake_publisher, requests):
-    pubsub.use_region("europe-west3")
+    connection.use_region("europe-west3")
     reports = []
 
-    pubsub.TopicPublisher(TOPIC).send_all(
+    publish.TopicPublisher(TOPIC).send_all(
         [Event(b"x", {"event": "a", "topic": "b", "googclient_schemaname": "s"}, "k")],
         report=lambda i, event, result: reports.append((i, result)),
     )
@@ -120,14 +120,14 @@ def test_topic_publisher_sends_publishable_attributes_through_the_chosen_endpoin
 
 
 def test_topic_publisher_batches_without_reordering_or_mixing_keys(requests, monkeypatch):
-    monkeypatch.setattr(pubsub.TopicPublisher, "BATCH_MESSAGES", 2)
-    monkeypatch.setattr(pubsub.TopicPublisher, "BATCH_BYTES", 5)
+    monkeypatch.setattr(publish.TopicPublisher, "BATCH_MESSAGES", 2)
+    monkeypatch.setattr(publish.TopicPublisher, "BATCH_BYTES", 5)
     plan = [
         Event(d, ordering_key=k) for d, k in [(b"1", "a"), (b"2", "a"), (b"3", "a"), (b"4", "b"), (b"5", "a")]
     ]
     plan += [Event(b"66666", ordering_key="a"), Event(b"7", ordering_key="a")]
 
-    pubsub.TopicPublisher(TOPIC).send_all(plan)
+    publish.TopicPublisher(TOPIC).send_all(plan)
 
     assert [[m.data for m in batch] for batch in requests] == [
         [b"1", b"2"],
@@ -142,7 +142,7 @@ def test_topic_publisher_batches_without_reordering_or_mixing_keys(requests, mon
 def test_topic_publisher_with_a_delay_sends_one_by_one(requests):
     sleeps = []
 
-    pubsub.TopicPublisher(TOPIC).send_all([Event(b"1"), Event(b"2")], delay=0.5, sleep=sleeps.append)
+    publish.TopicPublisher(TOPIC).send_all([Event(b"1"), Event(b"2")], delay=0.5, sleep=sleeps.append)
 
     assert [len(batch) for batch in requests] == [1, 1]
     assert sleeps == [0.5]
@@ -152,7 +152,7 @@ def test_topic_publisher_refuses_an_empty_message_before_sending_anything(reques
     plan = [Event(b"1"), Event(b"", {"googclient_schemaname": "s"})]
 
     with pytest.raises(ValueError, match="message 2 of 2 has no data"):
-        pubsub.TopicPublisher(TOPIC).send_all(plan)
+        publish.TopicPublisher(TOPIC).send_all(plan)
     assert requests == []
 
 
@@ -165,16 +165,16 @@ def no_emulator(monkeypatch):
 def test_connect_reports_an_emulator_that_is_not_running(no_emulator):
     with socket.create_server(("127.0.0.1", 0)) as server:
         port = server.getsockname()[1]
-        pubsub.connect(f"127.0.0.1:{port}")
+        connection.connect(f"127.0.0.1:{port}")
 
     with pytest.raises(ConnectionError, match=f"no Pub/Sub emulator answers at 127.0.0.1:{port}"):
-        pubsub.connect(f"127.0.0.1:{port}")
+        connection.connect(f"127.0.0.1:{port}")
 
 
 @pytest.mark.parametrize("address", ["localhost", "http://localhost:8085", ":8085", "localhost:port"])
 def test_connect_wants_host_and_port(no_emulator, address):
     with pytest.raises(ConnectionError, match="must be HOST:PORT"):
-        pubsub.connect(address)
+        connection.connect(address)
 
 
 @pytest.mark.parametrize(
@@ -189,7 +189,7 @@ def test_connect_reports_credentials_that_do_not_work(no_emulator, monkeypatch, 
     monkeypatch.setattr("google.auth.default", lambda scopes: (credentials, "p"))
 
     with pytest.raises(OSError, match=message):
-        pubsub.connect(None)
+        connection.connect(None)
 
 
 def test_connect_reports_missing_credentials(no_emulator, monkeypatch):
@@ -197,7 +197,7 @@ def test_connect_reports_missing_credentials(no_emulator, monkeypatch):
     monkeypatch.setattr("google.auth.default", lambda scopes: _raise(error))
 
     with pytest.raises(PermissionError, match="gcloud auth application-default login"):
-        pubsub.connect(None)
+        connection.connect(None)
 
 
 def _raise(error):
