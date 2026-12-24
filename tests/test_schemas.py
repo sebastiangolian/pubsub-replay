@@ -1,0 +1,264 @@
+import io
+import json
+
+import fastavro
+import pytest
+from google.api_core.exceptions import PermissionDenied
+
+from pubsub_replay import schemas
+from pubsub_replay.pubsub import with_schemas
+from pubsub_replay.recording import Event, read_recording, write_recording
+from pubsub_replay.schemas import REDACTED, Schema
+
+PROTO = Schema(
+    "projects/p/schemas/login@1",
+    "protobuf",
+    """
+    syntax = "proto3";
+    package events.v1;
+    import "google/protobuf/timestamp.proto";
+    message Login {
+      string user_id = 1;
+      Profile profile = 2;
+      repeated Profile others = 3;
+      int64 count = 4;
+      Kind kind = 5;
+      bytes token = 6;
+      map<string, string> labels = 7;
+      google.protobuf.Timestamp at = 8;
+      repeated string emails = 9;
+      map<string, Profile> by_name = 10;
+      message Profile { string email = 1; int32 age = 2; }
+      enum Kind { NONE = 0; SSO = 1; }
+    }
+    """,
+)
+LOGIN = {
+    "user_id": "u1",
+    "profile": {"email": "a@b.pl", "age": 30},
+    "others": [{"email": "c@d.pl"}, {"age": 5}],
+    "count": "9007199254740993",
+    "kind": "SSO",
+    "token": "AP8=",
+    "labels": {"email": "e@f.pl", "plan": "pro"},
+    "at": "2026-12-24T10:00:00Z",
+    "emails": ["g@h.pl", "i@j.pl"],
+    "by_name": {"x": {"email": "k@l.pl"}},
+}
+
+AVRO_DEFINITION = {
+    "type": "record",
+    "name": "Login",
+    "fields": [
+        {"name": "user_id", "type": "string"},
+        {"name": "email", "type": ["null", "string"], "default": None},
+        {"name": "at", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+        {"name": "token", "type": "bytes"},
+        {"name": "kind", "type": {"type": "enum", "name": "Kind", "symbols": ["NONE", "SSO"]}},
+        {
+            "name": "others",
+            "type": {
+                "type": "array",
+                "items": {
+                    "type": "record",
+                    "name": "Profile",
+                    "fields": [{"name": "email", "type": "string"}, {"name": "age", "type": ["null", "int"]}],
+                },
+            },
+        },
+        {"name": "profile", "type": ["null", "Profile"]},
+        {"name": "labels", "type": {"type": "map", "values": "string"}},
+    ],
+}
+AVRO = Schema("projects/p/schemas/login@2", "avro", json.dumps(AVRO_DEFINITION))
+
+
+def avro_payload():
+    stream = io.BytesIO()
+    value = {
+        "user_id": "u1",
+        "email": "a@b.pl",
+        "at": 1_700_000_000_123,
+        "token": b"\x00\xff",
+        "kind": "SSO",
+        "others": [{"email": "c@d.pl", "age": 7}],
+        "profile": {"email": "e@f.pl", "age": None},
+        "labels": {"email": "g@h.pl", "plan": "pro"},
+    }
+    fastavro.schemaless_writer(stream, fastavro.parse_schema(AVRO_DEFINITION), value)
+    return stream.getvalue()
+
+
+def test_protobuf_is_recorded_as_json_and_replayed_as_the_same_bytes(tmp_path):
+    path = tmp_path / "events.jsonl"
+    data = PROTO.codec.encode(LOGIN)
+
+    write_recording(path, [Event(data, schema=PROTO), Event(data, schema=PROTO)])
+
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [line.get("encoding") for line in lines] == [None, "protobuf", "protobuf"]
+    assert lines[0] == {"schema": PROTO.name, "type": "protobuf", "definition": PROTO.definition}
+    assert lines[1]["data"] == LOGIN
+    assert read_recording(path) == [Event(data, schema=PROTO)] * 2
+
+
+def test_avro_is_recorded_as_json_and_replayed_as_the_same_bytes(tmp_path):
+    path = tmp_path / "events.jsonl"
+
+    write_recording(path, [Event(avro_payload(), schema=AVRO)])
+
+    data = json.loads(path.read_text().splitlines()[1])["data"]
+    assert (data["user_id"], data["email"], data["kind"]) == ("u1", {"string": "a@b.pl"}, "SSO")
+    assert read_recording(path) == [Event(avro_payload(), schema=AVRO)]
+
+
+def test_raw_ignores_the_schema(tmp_path):
+    path = tmp_path / "events.jsonl"
+
+    write_recording(path, [Event(b"\x0a\x02u1", schema=PROTO)], raw=True)
+
+    [record] = [json.loads(line) for line in path.read_text().splitlines()]
+    assert (record["encoding"], record["data"]) == ("base64", "CgJ1MQ==")
+    assert "schema" not in record
+
+
+def test_redact_reaches_every_place_in_a_protobuf_message():
+    redacted = PROTO.codec.decode(PROTO.codec.redact(PROTO.codec.encode(LOGIN), {"email", "emails", "count"}))
+
+    assert redacted == {
+        **{k: v for k, v in LOGIN.items() if k != "count"},
+        "profile": {"email": REDACTED, "age": 30},
+        "others": [{"email": REDACTED}, {"age": 5}],
+        "labels": {"email": REDACTED, "plan": "pro"},
+        "emails": [REDACTED, REDACTED],
+        "by_name": {"x": {"email": REDACTED}},
+    }
+
+
+def test_redact_accepts_the_json_name_of_a_protobuf_field():
+    data = PROTO.codec.redact(PROTO.codec.encode({"user_id": "u1"}), {"userId"})
+
+    assert PROTO.codec.decode(data) == {"user_id": REDACTED}
+
+
+def test_redact_reaches_every_place_in_an_avro_record():
+    data = AVRO.codec.redact(avro_payload(), {"email", "age", "token", "at", "kind"})
+
+    assert b"@" not in data
+    redacted = AVRO.codec.decode(data)
+    assert redacted["user_id"] == "u1"
+    assert redacted["email"] == {"string": REDACTED}
+    assert (redacted["at"], redacted["token"], redacted["kind"]) == (0, "", "NONE")
+    assert redacted["others"] == [{"email": REDACTED, "age": None}]
+    assert redacted["labels"] == {"email": REDACTED, "plan": "pro"}
+
+
+@pytest.mark.parametrize(
+    ("schema", "error"),
+    [
+        (Schema("s", "protobuf", 'syntax = "proto3"; message A { strin a = 1; }'), "cannot compile"),
+        (Schema("s", "protobuf", 'syntax = "proto3"; message A {} message B {}'), "one top-level message"),
+        (Schema("s", "avro", "{"), "cannot read the Avro schema"),
+        (Schema("s", "avro", '{"type": "nonsense"}'), "cannot read the Avro schema"),
+        (Schema("s", "thrift", ""), "unknown schema type"),
+    ],
+)
+def test_a_schema_that_cannot_be_used_is_reported(schema, error):
+    with pytest.raises(ValueError, match=error):
+        _ = schema.codec
+
+
+def test_a_missing_extra_is_reported(monkeypatch):
+    def codec(definition):
+        raise ImportError("No module named fastavro", name="fastavro")
+
+    monkeypatch.setitem(schemas.CODECS, "avro", codec)
+
+    with pytest.raises(ValueError, match=r"fastavro is missing: pip install 'pubsub-replay\[schemas\]'"):
+        _ = Schema("s", "avro", "{}").codec
+
+
+@pytest.mark.parametrize(
+    ("line", "error"),
+    [
+        ('{"encoding": "protobuf", "data": {}}', '"schema" must name the protobuf schema'),
+        ('{"encoding": "protobuf", "schema": "other", "data": {}}', '"schema" must name the protobuf schema'),
+        ('{"encoding": "avro", "schema": "login", "data": {}}', '"schema" must name the avro schema'),
+        ('{"encoding": "protobuf", "schema": "login", "data": {"nope": 1}}', "does not fit the schema"),
+        ('{"encoding": "protobuf", "schema": "login", "data": {"id": {}}}', "does not fit the schema"),
+        ('{"encoding": "protobuf", "schema": "login", "data": "x"}', "must be a JSON object"),
+        ('{"schema": "x", "definition": "y"}', "a schema line needs exactly these strings"),
+    ],
+)
+def test_mistakes_with_schemas_name_the_line(tmp_path, line, error):
+    path = tmp_path / "events.jsonl"
+    schema = {
+        "schema": "login",
+        "type": "protobuf",
+        "definition": 'syntax = "proto3"; message Login { string id = 1; }',
+    }
+    path.write_text(json.dumps(schema) + "\n" + line + "\n")
+
+    with pytest.raises(ValueError, match=f"events.jsonl:2: .*{error}"):
+        read_recording(path)
+
+
+def test_avro_data_of_the_wrong_shape_is_reported():
+    with pytest.raises(ValueError, match="does not fit the schema"):
+        AVRO.codec.encode({"user_id": 5})
+
+
+def binary(data, name="projects/p/schemas/login", message_id="1"):
+    attributes = {
+        "googclient_schemaname": name,
+        "googclient_schemarevisionid": "1",
+        "googclient_schemaencoding": "BINARY",
+    }
+    return Event(data, attributes, message_id=message_id)
+
+
+def test_with_schemas_fetches_each_schema_once_and_only_for_binary_messages():
+    fetched = []
+
+    def fetch(name):
+        fetched.append(name)
+        return PROTO
+
+    json_encoded = Event(b"{}", {"googclient_schemaencoding": "JSON", "googclient_schemaname": "s"})
+    events = [Event(b"plain"), json_encoded, binary(b"\x0a\x02u1"), binary(b"")]
+
+    result = list(with_schemas(events, fetch=fetch))
+
+    assert [event.schema for event in result] == [None, None, PROTO, PROTO]
+    assert [event.data for event in result] == [event.data for event in events]
+    assert fetched == ["projects/p/schemas/login@1"]
+
+
+def test_with_schemas_keeps_a_message_the_schema_does_not_fully_describe():
+    warnings = []
+    unknown_field = b"\x0a\x02u1" + b"\xfa\x06\x01x"  # field 111
+
+    result = list(
+        with_schemas(
+            [binary(unknown_field), binary(b"\xff", message_id="2")],
+            fetch=lambda name: PROTO,
+            warn=warnings.append,
+        )
+    )
+
+    assert [(event.data, event.schema) for event in result] == [(unknown_field, None), (b"\xff", None)]
+    assert "message 1 is kept as base64: it has fields that the schema does not know" in warnings[0]
+    assert "message 2 is kept as base64: the payload does not fit the schema" in warnings[1]
+
+
+def test_with_schemas_goes_on_without_access_to_the_schema():
+    warnings = []
+
+    def fetch(name):
+        raise PermissionDenied("pubsub.schemas.get")
+
+    result = list(with_schemas([binary(b"a"), binary(b"b")], fetch=fetch, warn=warnings.append))
+
+    assert [event.schema for event in result] == [None, None]
+    [warning] = warnings
+    assert "login@1 are kept as base64: 403 pubsub.schemas.get" in warning

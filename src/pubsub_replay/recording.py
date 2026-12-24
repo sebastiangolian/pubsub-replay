@@ -4,6 +4,8 @@ The payload is stored in the most readable form that round-trips exactly:
 
 - ``"encoding": "json"``: the payload is a UTF-8 JSON object or array and ``data`` holds the parsed value,
 - ``"encoding": "text"``: the payload is any other UTF-8 text and ``data`` holds the string,
+- ``"encoding": "protobuf"`` or ``"avro"``: the payload is binary and ``data`` holds it as JSON, converted
+  with the schema that ``"schema"`` names. The schema is on a line of its own,
 - ``"encoding": "base64"``: anything else, ``data`` holds base64.
 
 A ``json`` payload is re-serialized on replay, so its bytes may differ in whitespace from the original
@@ -16,12 +18,13 @@ import base64
 import json
 import re
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-REDACTED = "***REDACTED***"
+from .schemas import CODECS, REDACTED, Schema
 
 
 @dataclass
@@ -31,6 +34,7 @@ class Event:
     ordering_key: str = ""
     message_id: str = ""
     publish_time: str = ""
+    schema: Schema | None = None  # set when ``data`` is binary and the schema can read it
 
 
 def encode_payload(data: bytes, *, raw: bool = False) -> tuple[str, Any]:
@@ -93,25 +97,34 @@ def decode_payload(encoding: str, value: Any) -> bytes:
             return base64.b64decode(value, validate=True)
         except ValueError as e:
             raise ValueError(f'"data" is not valid base64: {e}') from None
-    raise ValueError(f'unknown "encoding": {encoding!r} (use json, text or base64)')
+    raise ValueError(f'unknown "encoding": {encoding!r} (use json, text, base64, protobuf or avro)')
+
+
+def event_payload(event: Event, *, raw: bool = False) -> tuple[str, Any]:
+    """Like ``encode_payload``, but reads a binary payload with the event's schema."""
+    if event.schema and not raw:
+        return event.schema.type, event.schema.codec.decode(event.data)
+    return encode_payload(event.data, raw=raw)
 
 
 def event_to_record(event: Event, *, raw: bool = False) -> dict[str, Any]:
-    encoding, value = encode_payload(event.data, raw=raw)
+    encoding, value = event_payload(event, raw=raw)
     return {
         "message_id": event.message_id,
         "publish_time": event.publish_time,
         "ordering_key": event.ordering_key,
         "attributes": event.attributes,
         "encoding": encoding,
+        **({"schema": event.schema.name} if event.schema and not raw else {}),
         "data": value,
     }
 
 
-FIELDS = {"message_id", "publish_time", "ordering_key", "attributes", "encoding", "data"}
+FIELDS = {"message_id", "publish_time", "ordering_key", "attributes", "encoding", "schema", "data"}
+SCHEMA_FIELDS = {"schema", "type", "definition"}
 
 
-def record_to_event(record: Any) -> Event:
+def record_to_event(record: Any, schemas: dict[str, Schema] | None = None) -> Event:
     """Read one line of a recording. It may be written by hand, so mistakes get an error, not a guess."""
     if not isinstance(record, dict):
         raise ValueError("expected a JSON object with a message")
@@ -124,13 +137,28 @@ def record_to_event(record: Any) -> Event:
     attributes = record.get("attributes") or {}
     if not isinstance(attributes, dict):
         raise ValueError('"attributes" must be an object')
+    schema = None
+    if encoding in CODECS:
+        schema = (schemas or {}).get(record.get("schema"))
+        if schema is None or schema.type != encoding:
+            raise ValueError(f'"schema" must name the {encoding} schema on another line of the file')
+        data = schema.codec.encode(value)
+    else:
+        data = decode_payload(encoding, value)
     return Event(
-        data=decode_payload(encoding, value),
+        data=data,
         attributes={k: _as_string(v, f'attribute "{k}"') for k, v in attributes.items()},
         ordering_key=_as_string(record.get("ordering_key"), '"ordering_key"', default=""),
         message_id=_as_string(record.get("message_id"), '"message_id"', default=""),
         publish_time=_as_string(record.get("publish_time"), '"publish_time"', default=""),
+        schema=schema,
     )
+
+
+def _record_to_schema(record: dict[str, Any]) -> Schema:
+    if record.keys() != SCHEMA_FIELDS or not all(isinstance(value, str) for value in record.values()):
+        raise ValueError(f"a schema line needs exactly these strings: {', '.join(sorted(SCHEMA_FIELDS))}")
+    return Schema(record["schema"], record["type"], record["definition"])
 
 
 def _as_string(value: Any, name: str, default: str | None = None) -> str:
@@ -159,6 +187,7 @@ def write_recording(path: Path, events: Iterable[Event], *, raw: bool = False, a
     finds nothing leaves an existing recording as it was."""
     count = 0
     f = None
+    schemas = set()
     try:
         for event in events:
             line = json.dumps(event_to_record(event, raw=raw), ensure_ascii=False) + "\n"
@@ -166,6 +195,9 @@ def write_recording(path: Path, events: Iterable[Event], *, raw: bool = False, a
                 separator = "\n" if append and _lacks_final_newline(path) else ""
                 f = path.open("a" if append else "w", encoding="utf-8")
                 f.write(separator)
+            if event.schema and not raw and event.schema not in schemas:
+                schemas.add(event.schema)
+                f.write(json.dumps({"schema": event.schema.name, **_schema_body(event.schema)}) + "\n")
             f.write(line)
             f.flush()  # a long tap can be stopped at any time; keep what is already recorded
             count += 1
@@ -175,24 +207,44 @@ def write_recording(path: Path, events: Iterable[Event], *, raw: bool = False, a
     return count
 
 
+def _schema_body(schema: Schema) -> dict[str, str]:
+    return {"type": schema.type, "definition": schema.definition}
+
+
 def _lacks_final_newline(path: Path) -> bool:
     return path.exists() and path.read_bytes()[-1:] not in (b"", b"\n")
 
 
 def read_recording(path: Path) -> list[Event]:
-    events = []
     try:
         lines = path.read_text(encoding="utf-8").split("\n")
     except UnicodeDecodeError:
         raise ValueError(f"{path} is not a recording: it is not UTF-8 text") from None
+    schemas: dict[str, Schema] = {}
+    records = []
     for line_no, line in enumerate(lines, start=1):
         if not line.strip() or line.lstrip().startswith("//"):
             continue
-        try:
-            events.append(record_to_event(json.loads(line)))
-        except ValueError as e:
-            raise ValueError(f"{path}:{line_no}: {e}") from e
+        with _naming_the_line(path, line_no):
+            record = json.loads(line)
+            if isinstance(record, dict) and "definition" in record:
+                schema = _record_to_schema(record)
+                schemas[schema.name] = schema
+            else:
+                records.append((line_no, record))
+    events = []
+    for line_no, record in records:
+        with _naming_the_line(path, line_no):
+            events.append(record_to_event(record, schemas))
     return events
+
+
+@contextmanager
+def _naming_the_line(path: Path, line_no: int) -> Iterator[None]:
+    try:
+        yield
+    except ValueError as e:
+        raise ValueError(f"{path}:{line_no}: {e}") from e
 
 
 def redact(value: Any, keys: set[str]) -> Any:
@@ -205,10 +257,12 @@ def redact(value: Any, keys: set[str]) -> Any:
 
 
 def redact_event(event: Event, keys: set[str]) -> Event:
-    """Redact ``keys`` in the attributes and, for JSON payloads, in the payload."""
+    """Redact ``keys`` in the attributes and, for JSON payloads and those with a schema, in the payload."""
     if not keys:
         return event
     attributes = {k: REDACTED if k in keys else v for k, v in event.attributes.items()}
+    if event.schema:
+        return replace(event, data=event.schema.codec.redact(event.data, keys), attributes=attributes)
     value = _redactable(event)
     # A payload without the keys keeps its exact bytes.
     if value is not None and (redacted := redact(value, keys)) != value:
@@ -228,12 +282,12 @@ def _redactable(event: Event) -> dict | list | None:
 
 def can_redact(event: Event) -> bool:
     """Whether redaction can look inside the payload; otherwise only the attributes are redacted."""
-    return not event.data or _redactable(event) is not None
+    return not event.data or event.schema is not None or _redactable(event) is not None
 
 
 def preview(event: Event, width: int = 60) -> str:
-    encoding, value = encode_payload(event.data)
-    text = json.dumps(value, ensure_ascii=False) if encoding == "json" else str(value)
+    encoding, value = event_payload(event)
+    text = value if encoding in ("text", "base64") else json.dumps(value, ensure_ascii=False)
     return text if len(text) <= width else text[: width - 1] + "…"
 
 

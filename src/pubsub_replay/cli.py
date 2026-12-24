@@ -108,9 +108,18 @@ def _redacted(events: Iterable[Event], keys: set[str]) -> Iterator[Event]:
     finally:
         if unread:
             print(
-                f"warning: {unread} message(s) have a payload that is not JSON; --redact did not look inside",
+                f"warning: {unread} message(s) have a payload that --redact cannot read; it was not masked",
                 file=sys.stderr,
             )
+
+
+def _prepared(args: argparse.Namespace, events: Iterable[Event]) -> Iterator[Event]:
+    """What ``tap`` and ``record`` do to pulled events before writing them."""
+    from .pubsub import with_schemas
+
+    # Redaction needs the schema even with --raw, which only changes how the payload is written.
+    with_schema = with_schemas(events, warn=lambda text: print(f"warning: {text}", file=sys.stderr))
+    return _redacted(with_schema if args.redact or not args.raw else events, set(args.redact or []))
 
 
 def _cmd_topics(args: argparse.Namespace) -> int:
@@ -156,7 +165,7 @@ def _cmd_tap(args: argparse.Namespace) -> int:
         print(f"Tapping {topic} via {short_name(subscription)}; stops after {stop} or Ctrl+C.")
         events = pull_events(subscription, max_messages=args.max, ack=True, idle_timeout=args.idle_timeout)
         try:
-            redacted = _redacted(events, set(args.redact or []))
+            redacted = _prepared(args, events)
             write_recording(out, progress(redacted), raw=args.raw, append=args.append)
         except KeyboardInterrupt:
             pass
@@ -198,7 +207,7 @@ def _cmd_record(args: argparse.Namespace) -> int:
     subscription = _path(args, "subscriptions", args.subscription)
     _use_region(args, None if args.region else subscription_topic(subscription))
     events = pull_events(subscription, max_messages=args.max, ack=args.ack, idle_timeout=args.idle_timeout)
-    redacted = _redacted(events, set(args.redact or []))
+    redacted = _prepared(args, events)
     count = write_recording(args.out, redacted, raw=args.raw, append=args.append)
     print(_recorded(count, args.out) + (" (not acked)" if count and not args.ack else ""))
     return 0
