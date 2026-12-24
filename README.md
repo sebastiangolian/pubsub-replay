@@ -30,6 +30,9 @@ pubsub-replay topics --project my-proj
 pubsub-replay tap --project my-proj --redact email
 pubsub-replay tap course-events --project my-proj -o events.jsonl --max 20
 
+#    Record only some messages, or also those from the last hour if the topic retains messages.
+pubsub-replay tap course-events --project my-proj --filter 'attributes.event = "course.created"' --since 1h
+
 #    If a tap was killed before it could clean up, delete what it left behind.
 pubsub-replay cleanup --project my-proj
 
@@ -54,7 +57,7 @@ pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --att
 | Command | Options |
 | --- | --- |
 | `topics` | `--project ID`, `--match TEXT`, `--emulator HOST:PORT` |
-| `tap [TOPIC]` | `--project ID`, `--match TEXT` (narrows the pick list), `-o FILE` (default `<topic>-<timestamp>.jsonl`), `--append` \| `--overwrite`, `--max N` (default 100), `--idle-timeout SEC` (default: until Ctrl+C), `--redact KEY`, `--raw`, `--region R`, `--emulator HOST:PORT` |
+| `tap [TOPIC]` | `--project ID`, `--match TEXT` (narrows the pick list), `--filter EXPR`, `--since WHEN`, `-o FILE` (default `<topic>-<timestamp>.jsonl`), `--append` \| `--overwrite`, `--max N` (default 100), `--idle-timeout SEC` (default: until Ctrl+C), `--redact KEY`, `--raw`, `--region R`, `--emulator HOST:PORT` |
 | `cleanup` | `--project ID`, `--yes` (do not ask), `--emulator HOST:PORT` |
 | `record SUBSCRIPTION -o FILE` | `--project ID`, `--append` \| `--overwrite`, `--max N` (default 100), `--ack`, `--idle-timeout SEC` (stop after N seconds without messages), `--redact KEY` (repeatable), `--raw`, `--region R`, `--emulator HOST:PORT` |
 | `show FILE` | `--width N` |
@@ -71,7 +74,10 @@ Credentials (`gcloud auth application-default login`). `topics` needs `pubsub.to
 subscription, and `record` needs `roles/pubsub.subscriber`. A tap subscription is named `pubsub-replay-tap-<topic>-<id>`
 and labeled `created-by=pubsub-replay-tap`. If it cannot be deleted, for example because the process was killed,
 Pub/Sub removes it after one day without activity, or `cleanup` removes it right away. A tap only sees messages
-published after it starts.
+published after it starts, unless `--since` (e.g. `15m`, `2h`, `2026-01-31T12:00`) brings back older ones from a
+topic with [message retention](https://cloud.google.com/pubsub/docs/topic-message-retention). `--filter` takes the
+[filter syntax](https://cloud.google.com/pubsub/docs/subscription-message-filter) of Pub/Sub subscriptions, which
+looks at attributes only.
 
 ### Regional endpoints
 

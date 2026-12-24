@@ -275,3 +275,14 @@ def test_selection_can_run_to_the_end():
 def test_a_selection_that_makes_no_sense_fails(selection, error):
     with pytest.raises(ValueError, match=error):
         list(iter_selected([Event(b"a")] * 3, selection))
+
+
+def test_an_event_is_reported_only_once_it_is_in_the_file(tmp_path):
+    path = tmp_path / "events.jsonl"
+    seen = []
+
+    write_recording(
+        path, [Event(b"a"), Event(b"b")], written=lambda e: seen.append(len(read_recording(path)))
+    )
+
+    assert seen == [1, 2]

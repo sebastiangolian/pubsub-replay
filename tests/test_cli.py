@@ -4,11 +4,12 @@ import json
 import socket
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from pubsub_replay import pubsub
-from pubsub_replay.cli import _cmd_cleanup, _path, _use_region, main
+from pubsub_replay.cli import _cmd_cleanup, _path, _use_region, main, moment
 from pubsub_replay.recording import Event, read_recording
 from pubsub_replay.schemas import Schema
 
@@ -431,3 +432,27 @@ def test_record_decodes_and_redacts_a_payload_with_a_schema(tmp_path, pulled, mo
 
     assert main(["show", str(out)]) == 0
     assert '{"user_id": "u1", "email": "***REDACTED***"}\n1 message(s)' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("90s", timedelta(seconds=90)),
+        ("15m", timedelta(minutes=15)),
+        ("2h", timedelta(hours=2)),
+        ("1d", timedelta(days=1)),
+    ],
+)
+def test_moment_reads_how_long_ago(text, expected):
+    assert abs(datetime.now(UTC) - moment(text) - expected) < timedelta(seconds=5)
+
+
+def test_moment_reads_a_time():
+    assert moment("2026-01-31T12:00:00+02:00") == datetime(2026, 1, 31, 10, tzinfo=UTC)
+    assert moment("2026-01-31T12:00") == datetime(2026, 1, 31, 12).astimezone(UTC)
+
+
+@pytest.mark.parametrize("text", ["soon", "5", "5w", "2999-01-01T00:00", "99999999999d"])
+def test_moment_refuses_what_is_not_in_the_past(text):
+    with pytest.raises(argparse.ArgumentTypeError):
+        moment(text)

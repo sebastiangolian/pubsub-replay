@@ -5,6 +5,9 @@
 
 import json
 import os
+import signal
+import subprocess
+import sys
 import uuid
 
 import pytest
@@ -205,3 +208,80 @@ def test_record_decodes_a_topic_with_an_avro_schema(tmp_path, pubsub, capsys):
     # The topic checks what is published against the schema, so this also proves the bytes are right.
     assert main(["replay", str(recording), "--topic", topic]) == 0
     assert "published as" in capsys.readouterr().out
+
+
+def tap_process(topic, recording, *options):
+    command = [sys.executable, "-u", "-m", "pubsub_replay.cli", "tap", topic, "-o", str(recording), *options]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert "Tapping" in process.stdout.readline()
+    return process
+
+
+def test_tap_with_a_filter_records_only_what_matches_and_in_order(tmp_path, pubsub):
+    publisher, _, topic_with_subscription = pubsub
+    topic, _ = topic_with_subscription()
+    recording = tmp_path / "tap.jsonl"
+
+    process = tap_process(topic, recording, "--filter", 'attributes.event = "a"', "--max", "5")
+    for i in range(10):
+        event = "a" if i % 2 else "b"
+        publisher.publish(topic, str(i).encode(), ordering_key="k", event=event).result()
+    process.communicate(timeout=20)
+
+    assert [json.loads(line)["data"] for line in recording.read_text().splitlines()] == [
+        "1",
+        "3",
+        "5",
+        "7",
+        "9",
+    ]
+
+
+def test_tap_with_a_wrong_filter_fails_at_once(tmp_path, pubsub, capsys):
+    from pubsub_replay.cli import main
+
+    _, _, topic_with_subscription = pubsub
+    topic, _ = topic_with_subscription()
+
+    assert main(["tap", topic, "-o", str(tmp_path / "x.jsonl"), "--filter", "attributes.event == 1"]) == 1
+    assert "error:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("stop", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_tap_that_is_stopped_keeps_the_recording_and_removes_its_subscription(tmp_path, pubsub, stop):
+    publisher, _, topic_with_subscription = pubsub
+    topic, consumer_sub = topic_with_subscription()
+    recording = tmp_path / "tap.jsonl"
+
+    process = tap_process(topic, recording)
+    publisher.publish(topic, b"hello").result()
+    assert "hello" in process.stdout.readline()
+    process.send_signal(stop)
+    output, _ = process.communicate(timeout=20)
+
+    assert process.returncode == 0
+    assert "Recorded 1 message(s)" in output
+    assert json.loads(recording.read_text())["data"] == "hello"
+    assert list(publisher.list_topic_subscriptions(request={"topic": topic})) == [consumer_sub]
+
+
+def test_tap_since_brings_back_older_messages_of_a_topic_that_retains_them(tmp_path, pubsub, capsys):
+    from pubsub_replay.cli import main
+
+    publisher, _, topic_with_subscription = pubsub
+    plain_topic, _ = topic_with_subscription()
+    topic = plain_topic + "-retained"
+    publisher.create_topic(request={"name": topic, "message_retention_duration": {"seconds": 3600}})
+    publisher.publish(topic, b"old").result()
+    recording = tmp_path / "tap.jsonl"
+
+    assert (
+        main(["tap", topic, "-o", str(recording), "--since", "5m", "--max", "1", "--idle-timeout", "10"]) == 0
+    )
+    assert json.loads(recording.read_text())["data"] == "old"
+
+    assert main(["tap", topic, "--since", "2h"]) == 1
+    assert "retains messages only for 1:00:00" in capsys.readouterr().err
+    assert main(["tap", plain_topic, "--since", "5m"]) == 1
+    assert "does not retain messages" in capsys.readouterr().err
+    publisher.delete_topic(request={"topic": topic})

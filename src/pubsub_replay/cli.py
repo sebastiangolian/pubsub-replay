@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import signal
 import sys
+import threading
 from collections.abc import Callable, Iterable, Iterator
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -153,24 +156,43 @@ def _cmd_tap(args: argparse.Namespace) -> int:
     out = args.out or Path(f"{short_name(topic)}-{datetime.now():%Y%m%d-%H%M%S}.jsonl")
     recorded = 0
 
-    def progress(events: Iterable[Event]) -> Iterator[Event]:
+    def report(event: Event) -> None:
         nonlocal recorded
-        for event in events:
-            recorded += 1
-            print(f"  [{recorded}] {event.publish_time or '-'} {preview(event)}")
-            yield event
+        recorded += 1
+        print(f"  [{recorded}] {event.publish_time or '-'} {preview(event)}", flush=True)
 
-    with temporary_subscription(topic) as subscription:
+    with (
+        _stop_on_termination(),
+        temporary_subscription(topic, filter=args.filter, since=args.since) as subscription,
+    ):
         stop = f"{args.max} message(s)" + (f" or {args.idle_timeout:g}s idle" if args.idle_timeout else "")
         print(f"Tapping {topic} via {short_name(subscription)}; stops after {stop} or Ctrl+C.")
         events = pull_events(subscription, max_messages=args.max, ack=True, idle_timeout=args.idle_timeout)
         try:
-            redacted = _prepared(args, events)
-            write_recording(out, progress(redacted), raw=args.raw, append=args.append)
+            prepared = _prepared(args, events)
+            write_recording(out, prepared, raw=args.raw, append=args.append, written=report)
         except KeyboardInterrupt:
             pass
     print(f"{_recorded(recorded, out)}; temporary subscription removed.")
     return 0
+
+
+@contextmanager
+def _stop_on_termination() -> Iterator[None]:
+    """Treat ``kill`` and a closed terminal like Ctrl+C, so that the temporary subscription is deleted."""
+
+    def stop(signum: int, frame: object) -> None:
+        raise KeyboardInterrupt
+
+    signals = [signal.SIGTERM, *([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])]
+    if threading.current_thread() is not threading.main_thread():  # only the main one may set handlers
+        signals = []
+    previous = {s: signal.signal(s, stop) for s in signals}
+    try:
+        yield
+    finally:
+        for s, handler in previous.items():
+            signal.signal(s, handler)
 
 
 def _cmd_cleanup(args: argparse.Namespace, ask: Callable[[str], str] = input) -> int:
@@ -341,6 +363,26 @@ def seconds(text: str) -> float:
     return value
 
 
+def moment(text: str) -> datetime:
+    """Read a point in the past: ``90s``, ``15m``, ``2h`` or ``1d`` ago, or an ISO 8601 time."""
+    now = datetime.now(UTC)
+    if match := re.fullmatch(r"(\d+)([smhd])", text):
+        unit = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}[match[2]]
+        try:
+            return now - timedelta(**{unit: int(match[1])})
+        except OverflowError:
+            raise argparse.ArgumentTypeError(f"{text} is too long ago") from None
+    try:
+        time = datetime.fromisoformat(text).astimezone(UTC)  # without an offset: local time
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected e.g. 15m, 2h, 1d or 2026-01-31T12:00, got {text!r}"
+        ) from None
+    if time > now:
+        raise argparse.ArgumentTypeError(f"{text} is in the future")
+    return time
+
+
 def header(text: str) -> tuple[str, str]:
     try:
         return parse_header(text)
@@ -375,6 +417,18 @@ def build_parser() -> argparse.ArgumentParser:
     tap.add_argument("--project", help="GCP project id (default: $GOOGLE_CLOUD_PROJECT)")
     tap.add_argument(
         "--match", metavar="TEXT", help="when picking, only list topics whose name contains TEXT"
+    )
+    tap.add_argument(
+        "--filter",
+        default="",
+        metavar="EXPR",
+        help="""only messages that match this Pub/Sub filter, e.g. 'attributes.event = "created"'""",
+    )
+    tap.add_argument(
+        "--since",
+        type=moment,
+        metavar="WHEN",
+        help="also bring back older messages, e.g. 15m, 2h or 2026-01-31T12:00 (the topic must retain them)",
     )
     tap.add_argument("-o", "--out", type=Path, help="recording file (default: <topic>-<timestamp>.jsonl)")
     _add_existing_file_options(tap)
@@ -510,6 +564,7 @@ def _expected_errors() -> tuple[type[BaseException], ...]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    os.environ.setdefault("GRPC_VERBOSITY", "ERROR")  # read on import; gRPC logs harmless notes otherwise
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
