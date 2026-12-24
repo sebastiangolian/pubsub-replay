@@ -353,3 +353,37 @@ def test_avro_nan_becomes_standard_json():
 
     assert schema.codec.decode(data) == {"x": "NaN"}
     assert schema.codec.survives(data)
+
+
+def test_redact_reaches_into_json_inside_a_string_field():
+    proto = Schema(
+        "p",
+        "protobuf",
+        'syntax = "proto3"; message A { string body = 1; repeated string l = 2; map<string, string> m = 3; }',
+    )
+    avro = Schema(
+        "a", "avro", '{"type": "record", "name": "A", "fields": [{"name": "body", "type": "string"}]}'
+    )
+    inner = '{"email":"a@b.pl"}'
+
+    for schema, value in ((proto, {"body": inner, "l": [inner], "m": {"k": inner}}), (avro, {"body": inner})):
+        redacted = redact_event(Event(schema.codec.encode(value), schema=schema), {"email"})
+
+        assert redacted.schema == schema
+        assert b"a@b.pl" not in redacted.data
+        assert json.loads(schema.codec.decode(redacted.data)["body"]) == {"email": REDACTED}
+
+
+def test_redact_does_not_miss_what_is_packed_in_an_any():
+    definition = """
+    syntax = "proto3";
+    import "google/protobuf/any.proto";
+    import "google/protobuf/struct.proto";
+    message A { google.protobuf.Any detail = 1; google.protobuf.Struct unused = 2; }
+    """
+    schema = Schema("s", "protobuf", definition)
+    detail = {"@type": "type.googleapis.com/google.protobuf.Struct", "value": {"email": "a@b.pl"}}
+    event = Event(schema.codec.encode({"detail": detail}), schema=schema)
+
+    assert redact_event(event, {"email"}) == Event(REDACTED.encode())
+    assert redact_event(event, {"phone"}) == event

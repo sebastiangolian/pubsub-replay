@@ -12,6 +12,7 @@ from .push import (
     ACK_STATUSES,
     DEFAULT_SUBSCRIPTION,
     PushSender,
+    merge_headers,
     payload_content_type,
     push_envelope,
     unwrapped_headers,
@@ -57,8 +58,11 @@ class ClientSender:
             envelope = push_envelope(event, self.subscription, attempt if self.number_attempts else None)
             response = self.client.post(self.path, json=envelope, headers=self.headers, **self._options)
         else:
-            headers = {"Content-Type": payload_content_type(event)}
-            headers |= unwrapped_headers(event, self.subscription) | self.headers
+            headers = merge_headers(
+                {"Content-Type": payload_content_type(event)},
+                unwrapped_headers(event, self.subscription),
+                self.headers,
+            )
             options = {self._body: event.data, **self._options}
             response = self.client.post(self.path, headers=headers, **options)
         return Answer(

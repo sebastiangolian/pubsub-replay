@@ -24,7 +24,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from .schemas import CODECS, REDACTED, Schema
+from .redaction import REDACTED, Keys, redact_json, redact_text
+from .schemas import CODECS, Schema
 
 
 @dataclass
@@ -64,7 +65,11 @@ def load_exact(text: str) -> Any:
 
     def exact_float(literal: str) -> float:
         number = float(literal)
-        if Decimal(literal) != Decimal(repr(number)):
+        try:
+            exact = Decimal(literal) == Decimal(repr(number))
+        except ArithmeticError:  # an exponent beyond what Decimal takes
+            exact = False
+        if not exact:
             raise ValueError(f"{literal} does not fit a float")
         return number
 
@@ -110,6 +115,12 @@ def event_payload(event: Event, *, raw: bool = False) -> tuple[str, Any]:
     if event.schema and not raw:
         return event.schema.type, event.schema.codec.decode(event.data)
     return encode_payload(event.data, raw=raw)
+
+
+def decode_event_payload(event: Event) -> bytes:
+    """The payload as it comes back from a recording."""
+    encoding, value = event_payload(event)
+    return event.schema.codec.encode(value) if event.schema else decode_payload(encoding, value)
 
 
 def event_to_record(event: Event, *, raw: bool = False) -> dict[str, Any]:
@@ -177,14 +188,20 @@ def _as_string(value: Any, name: str, default: str | None = None) -> str:
     raise ValueError(f"{name} must be a string")
 
 
-def check_output(path: Path, *, append: bool = False, overwrite: bool = False) -> None:
+def check_output(
+    path: Path,
+    *,
+    append: bool = False,
+    overwrite: bool = False,
+    hint: str = "pass --append or --overwrite, or choose another file",
+) -> None:
     """Fail before anything is pulled if ``path`` cannot be written or holds a recording to keep."""
     if path.is_dir():
         raise ValueError(f"{path} is a directory")
     if not path.parent.is_dir():
         raise ValueError(f"directory {path.parent} does not exist")
     if not append and not overwrite and path.exists() and path.stat().st_size:
-        raise ValueError(f"{path} already exists: pass --append or --overwrite, or choose another file")
+        raise ValueError(f"{path} already exists: {hint}")
 
 
 def write_recording(
@@ -192,22 +209,26 @@ def write_recording(
     events: Iterable[Event],
     *,
     raw: bool = False,
+    exact: bool = False,
     append: bool = False,
     written: Callable[[Event], None] = lambda event: None,
 ) -> int:
     """Write ``events`` as they come. The file is opened with the first one, so a pull that fails or
-    finds nothing leaves an existing recording as it was. ``written`` is told about each event in the file."""
+    finds nothing leaves an existing recording as it was. ``written`` is told about each event in the file.
+
+    ``raw`` stores every payload as base64, ``exact`` only those whose bytes would change otherwise."""
     count = 0
     f = None
     schemas = set()
     try:
         for event in events:
-            line = json.dumps(event_to_record(event, raw=raw), ensure_ascii=False) + "\n"
+            as_base64 = raw or (exact and decode_event_payload(event) != event.data)
+            line = json.dumps(event_to_record(event, raw=as_base64), ensure_ascii=False) + "\n"
             if f is None:
                 separator = "\n" if append and _lacks_final_newline(path) else ""
                 f = path.open("a" if append else "w", encoding="utf-8")
                 f.write(separator)
-            if event.schema and not raw and event.schema not in schemas:
+            if event.schema and not as_base64 and event.schema not in schemas:
                 schemas.add(event.schema)
                 f.write(json.dumps({"schema": event.schema.name, **_schema_body(event.schema)}) + "\n")
             f.write(line)
@@ -268,67 +289,23 @@ def redact_event(event: Event, keys: set[str], unread: Callable[[Event], None] =
     """
     if not keys:
         return event
-    event = replace(event, attributes={k: REDACTED if k in keys else v for k, v in event.attributes.items()})
+    names = Keys(keys)
+    attributes = {k: REDACTED if k in names else redact_text(v, names) for k, v in event.attributes.items()}
+    event = replace(event, attributes=attributes)
     if event.schema:
         try:
-            data = event.schema.codec.redact(event.data, keys)
+            data = event.schema.codec.redact(event.data, names)
             if event.schema.codec.survives(data):
                 return replace(event, data=data)
         except Exception:  # whatever went wrong, the payload must not get out as it is
             pass
         return replace(event, data=REDACTED.encode(), schema=None)
-    redacted = _redact_json(event.data, keys)
+    redacted = redact_json(event.data, names)
     if redacted is None:
         if event.data:
             unread(event)
         return event
     return replace(event, data=redacted)
-
-
-class _Literal(str):
-    """A number exactly as it was written."""
-
-
-class _Members(list):
-    """The ``(key, value)`` pairs of a JSON object, repeated keys included."""
-
-
-def _redact_json(data: bytes, keys: set[str]) -> bytes | None:
-    """Mask ``keys`` anywhere in a JSON object or array and keep everything else as it is written.
-
-    Returns None if ``data`` is not one.
-    """
-
-    found = False
-
-    def mask(value: Any) -> Any:
-        nonlocal found
-        if isinstance(value, _Members):
-            found = found or any(k in keys for k, _ in value)
-            return _Members((k, REDACTED if k in keys else mask(v)) for k, v in value)
-        return [mask(item) for item in value] if isinstance(value, list) else value
-
-    def dump(value: Any) -> str:
-        if isinstance(value, _Members):
-            return "{" + ",".join(f"{json.dumps(k)}:{dump(v)}" for k, v in value) + "}"
-        if isinstance(value, list):
-            return "[" + ",".join(dump(item) for item in value) + "]"
-        return value if isinstance(value, _Literal) else json.dumps(value)
-
-    try:
-        value = json.loads(
-            data.decode("utf-8"),
-            object_pairs_hook=_Members,
-            parse_float=_Literal,
-            parse_int=_Literal,
-            parse_constant=_Literal,
-        )
-        if not isinstance(value, list):  # objects are lists of members here
-            return None
-        masked = dump(mask(value))
-    except (ValueError, RecursionError):
-        return None
-    return masked.encode("utf-8") if found else data
 
 
 def printable(text: str) -> str:

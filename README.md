@@ -169,7 +169,8 @@ Each line holds one message, see [examples/course-events.jsonl](examples/course-
 - `record` and `tap` do not touch a file that already holds messages unless you pass `--append` or `--overwrite`,
   and even then only once the first message arrives.
 - `--redact KEY` masks that key in attributes and anywhere in JSON payloads and those with a schema, before
-  anything is written to disk. A value in a schema that is not a string is left out or blanked instead, and a payload
+  anything is written to disk. It also looks into strings that hold JSON, and `user_email` stands for `userEmail`
+  and `User-Email` as well. A value in a schema that is not a string is left out or blanked instead, and a payload
   that has no valid masked form is replaced as a whole. It cannot look inside other payloads and warns when it meets
   one. In this repository, recordings are git-ignored
   (`*.jsonl`) because they can contain real data; do the same in yours.
@@ -185,6 +186,9 @@ recording too, so replaying needs no access to it:
 {"schema": "projects/my-proj/schemas/login@8b53e4a6", "type": "protobuf", "definition": "syntax = \"proto3\"; message Login { string user_id = 1; }"}
 {"message_id": "7", "attributes": {"event": "on-login"}, "encoding": "protobuf", "schema": "projects/my-proj/schemas/login@8b53e4a6", "data": {"user_id": "u1"}}
 ```
+
+If the topic uses the JSON encoding of its schema, payloads are recorded as plain JSON. Redacting them may then give a
+message that the topic does not accept back.
 
 If a payload would lose something on the way to JSON and back, or the schema cannot be used, the message is stored
 as `base64` with a warning.

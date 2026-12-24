@@ -16,6 +16,8 @@
 
 ### Changed
 
+- `--redact user_email` also masks `userEmail`, `User-Email` and so on, and looks into strings that hold JSON.
+- An empty option value, such as `--emulator "$UNSET"`, is an error. It used to mean Google Cloud.
 - `record` and `tap` refuse a file that already holds messages unless `--append` or `--overwrite` is passed.
 - `replay --push` exits with 1 when a message was not acked. Only status 200, 201, 202 and 204 is an ack, redirects
   are not followed, and the consumer has 10 seconds to answer instead of 30.
@@ -24,6 +26,8 @@
 
 ### Fixed
 
+- `topics --match` also matched the project id.
+- `record` failed on a subscription whose topic was deleted.
 - `cleanup` stopped at the first subscription that was already gone.
 - `--redact` left a value in the file when its JSON object had a repeated key, and altered long numbers.
 - When Pub/Sub stopped answering, `tap` and `record` went silent. They now say so and go on once it answers.

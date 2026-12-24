@@ -54,7 +54,7 @@ def _matching_topics(args: argparse.Namespace) -> list[pubsub.TopicInfo]:
     return [
         t
         for t in pubsub.list_topics(_project(args))
-        if not args.match or args.match.lower() in t.name.lower()
+        if not args.match or args.match.lower() in pubsub.short_name(t.name).lower()
     ]
 
 
@@ -87,7 +87,7 @@ def choose_topic(
             return None
         if answer.isdigit() and 1 <= int(answer) <= len(shown):
             return shown[int(answer) - 1]
-        shown = [t for t in topics if answer.lower() in t.name.lower()]
+        shown = [t for t in topics if answer.lower() in pubsub.short_name(t.name).lower()]
 
 
 def _use_region(args: argparse.Namespace, topic: str | None) -> None:
@@ -347,7 +347,7 @@ def _replay_to_push(args: argparse.Namespace, plan: list[Event]) -> int:
         wrapped=not args.no_wrapper,
     )
     if args.dead_letter:
-        check_output(args.dead_letter)
+        check_output(args.dead_letter, hint="choose another file for the dead letters")
     sender.check()
     deliveries = 0
     acked: set[int] = set()
@@ -379,6 +379,6 @@ def _replay_to_push(args: argparse.Namespace, plan: list[Event]) -> int:
         if args.dead_letter and len(acked) < len(plan):
             # After Ctrl+C also what was not finished. The copies made by --duplicate are the same object.
             once = {id(event): event for i, event in enumerate(plan) if i not in acked}
-            write_recording(args.dead_letter, once.values())
+            write_recording(args.dead_letter, once.values(), exact=True)
             print(f"Wrote {len(once)} message(s) that were not acked to {args.dead_letter}")
     return 1 if failed else 0
