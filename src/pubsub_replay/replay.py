@@ -6,8 +6,9 @@ import heapq
 import random
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Executor, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -124,7 +125,23 @@ def deliver(
         started = time.monotonic()
         return sender.send(plan[i], attempts[i]), time.monotonic() - started
 
-    with _InThisThread() if concurrency == 1 else ThreadPoolExecutor(max_workers=concurrency) as pool:
+    def finish(future: Future) -> None:
+        i = running.pop(future)
+        answer, seconds = future.result()
+        again = not answer.acked and attempts[i] < retry.attempts
+        retry_in = retry.backoff(attempts[i]) if again else None
+        delivery = last[i] = Delivery(i, plan[i], attempts[i], answer, seconds, retry_in)
+        if retry_in is not None:
+            heapq.heappush(waiting, (time.monotonic() + retry_in, i))
+        else:
+            lane = lanes[plan[i].ordering_key or i]
+            lane.popleft()
+            if lane:
+                heapq.heappush(ready, lane[0])
+        report(delivery)
+
+    pool = _InThisThread() if concurrency == 1 else ThreadPoolExecutor(max_workers=concurrency)
+    with pool, _finishing(running, finish):
         while ready or waiting or running:
             now = time.monotonic()
             while waiting and waiting[0][0] <= now:
@@ -142,20 +159,20 @@ def deliver(
                 time.sleep(pause or 0.0)
                 continue
             for future in wait(running, timeout=pause, return_when=FIRST_COMPLETED).done:
-                i = running.pop(future)
-                answer, seconds = future.result()
-                again = not answer.acked and attempts[i] < retry.attempts
-                retry_in = retry.backoff(attempts[i]) if again else None
-                delivery = last[i] = Delivery(i, plan[i], attempts[i], answer, seconds, retry_in)
-                if retry_in is not None:
-                    heapq.heappush(waiting, (time.monotonic() + retry_in, i))
-                else:
-                    lane = lanes[plan[i].ordering_key or i]
-                    lane.popleft()
-                    if lane:
-                        heapq.heappush(ready, lane[0])
-                report(delivery)
+                finish(future)
     return [delivery for delivery in last if delivery is not None]
+
+
+@contextmanager
+def _finishing(running: dict[Future, int], finish: Callable[[Future], None]) -> Iterator[None]:
+    """After Ctrl+C the consumer still answers what it has already been sent, so take these answers in."""
+    try:
+        yield
+    except KeyboardInterrupt:
+        for future in wait(running).done:
+            if future.exception() is None:
+                finish(future)
+        raise
 
 
 def _time_until(*moments: list[float]) -> float | None:

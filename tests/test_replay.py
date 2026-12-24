@@ -147,3 +147,27 @@ def test_backoff_doubles_up_to_the_maximum():
 
 def test_nothing_to_deliver():
     assert deliver([], Consumer()) == []
+
+
+def test_ctrl_c_takes_in_the_answers_to_what_was_already_sent():
+    sent = threading.Barrier(3, timeout=5)
+
+    class Slow:
+        def send(self, event, attempt):
+            if event.data == b"last":
+                raise AssertionError("nothing new may start")
+            sent.wait()
+            time.sleep(0.05)
+            return Answer(True, "ok")
+
+    def interrupt(*args, **kwargs):
+        sent.wait()
+        raise KeyboardInterrupt
+
+    reported = []
+    plan = [Event(b"a"), Event(b"b"), Event(b"last")]
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr("pubsub_replay.replay._time_until", interrupt)
+        deliver(plan, Slow(), concurrency=2, report=lambda delivery: reported.append(delivery.index))
+
+    assert sorted(reported) == [0, 1]

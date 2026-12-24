@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 
 from .connection import client_options
 from .recording import Event
@@ -79,8 +79,10 @@ class TopicPublisher:
         if len(lanes) == 1:
             send(next(iter(lanes.values())))
             return
-        futures = [pool.submit(send, lane) for lane in lanes.values()]
+        futures: list[Future[None]] = []
         try:
+            for lane in lanes.values():
+                futures.append(pool.submit(send, lane))
             for future in futures:
                 future.result()
         finally:  # after an error or Ctrl+C, requests already under way finish and no other starts

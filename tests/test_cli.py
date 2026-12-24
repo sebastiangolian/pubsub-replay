@@ -13,6 +13,7 @@ from pubsub_replay import connection, publish, pubsub
 from pubsub_replay.cli import main, moment
 from pubsub_replay.commands import _path, _use_region, cleanup
 from pubsub_replay.recording import Event, read_recording
+from pubsub_replay.redaction import REDACTED
 from pubsub_replay.schemas import Schema
 
 
@@ -592,3 +593,22 @@ def test_dead_letters_keep_the_exact_bytes(tmp_path, push_endpoint):
     main(["replay", file, "--push", push_endpoint.url, "--dead-letter", str(dead)])
 
     assert read_recording(dead)[0].data == payload
+
+
+def test_redact_takes_several_keys_and_warns_about_one_that_never_came_up(tmp_path, pulled, capsys):
+    pulled.append(Event(b'{"email": "a@b.pl", "phone": "123", "n": 1}', message_id="1"))
+    out = tmp_path / "events.jsonl"
+
+    options = ["--redact", "email, Phone", "--redact", "adress"]
+    assert main(["record", "projects/p/subscriptions/s", "-o", str(out), *options]) == 0
+
+    assert json.loads(out.read_text())["data"] == {"email": REDACTED, "phone": REDACTED, "n": 1}
+    assert "nothing was masked for --redact adress: no message had it as a key" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("keys", ["", "email,"])
+def test_an_empty_key_to_redact_is_an_error(tmp_path, keys, capsys):
+    with pytest.raises(SystemExit):
+        main(["record", "s", "--project", "p", "-o", str(tmp_path / "x"), "--redact", keys])
+
+    assert "must not be empty" in capsys.readouterr().err

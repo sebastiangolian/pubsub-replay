@@ -18,7 +18,7 @@ import base64
 import json
 import os
 import re
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -151,6 +151,8 @@ def record_to_event(record: Any, schemas: dict[str, Schema] | None = None) -> Ev
         raise ValueError('"data" is missing')
     value = record["data"]
     encoding = record.get("encoding") or ("json" if isinstance(value, dict | list) else "text")
+    if not isinstance(encoding, str):
+        raise ValueError('"encoding" must be a string')
     attributes = record.get("attributes") or {}
     if not isinstance(attributes, dict):
         raise ValueError('"attributes" must be an object')
@@ -290,11 +292,13 @@ def _naming_the_line(path: Path, line_no: int) -> Iterator[None]:
         yield
     except ValueError as e:
         raise ValueError(f"{path}:{line_no}: {e}") from e
+    except RecursionError:
+        raise ValueError(f"{path}:{line_no}: the data is nested too deeply") from None
 
 
 def redact_event(
     event: Event,
-    keys: set[str],
+    keys: Collection[str],
     unread: Callable[[Event], None] = lambda event: None,
     json_schema: Callable[[Event], Schema | None] = lambda event: None,
 ) -> Event:
@@ -306,7 +310,7 @@ def redact_event(
     """
     if not keys:
         return event
-    names = Keys(keys)
+    names = keys if isinstance(keys, Keys) else Keys(keys)
     attributes = {k: REDACTED if k in names else redact_text(v, names) for k, v in event.attributes.items()}
     event = replace(event, attributes=attributes)
     if event.schema:

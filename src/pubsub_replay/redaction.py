@@ -19,8 +19,18 @@ class Keys(frozenset[str]):
     def __new__(cls, names: Iterable[str]) -> Keys:
         return super().__new__(cls, (_plain(name) for name in names))
 
+    def __init__(self, names: Iterable[str]):
+        self.found: set[str] = set()  # those asked for with success so far
+
     def __contains__(self, name: object) -> bool:
-        return isinstance(name, str) and super().__contains__(_plain(name))
+        if not isinstance(name, str) or not super().__contains__(plain := _plain(name)):
+            return False
+        self.found.add(plain)
+        return True
+
+    def missing(self, names: Iterable[str]) -> list[str]:
+        """Which of ``names`` never came up."""
+        return [name for name in names if _plain(name) not in self.found]
 
 
 def _plain(name: str) -> str:

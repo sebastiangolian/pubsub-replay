@@ -172,8 +172,8 @@ Each line holds one message, see [examples/course-events.jsonl](examples/course-
   anything is written to disk. It also looks into strings that hold JSON, and `user_email` stands for `userEmail`
   and `User-Email` as well. A value in a schema that is not a string is left out or blanked instead, and a payload
   that has no valid masked form is replaced as a whole. It cannot look inside other payloads and warns when it meets
-  one. In this repository, recordings are git-ignored
-  (`*.jsonl`) because they can contain real data; do the same in yours.
+  one. Several keys can be given as `email,phone`, and a key that no message had is reported, as it may be a typo. In
+  this repository, recordings are git-ignored (`*.jsonl`) because they can contain real data; do the same in yours.
 
 ## Topics with a schema
 
