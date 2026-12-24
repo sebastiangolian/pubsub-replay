@@ -356,3 +356,18 @@ def test_exact_keeps_the_bytes_that_json_would_change(tmp_path):
 
     assert [json.loads(line)["encoding"] for line in path.read_text().splitlines()] == ["base64", "json"]
     assert [event.data for event in read_recording(path)] == [spaced, plain]
+
+
+@pytest.mark.parametrize("times", [1, 2, 3])
+def test_redact_reaches_into_json_encoded_several_times(times):
+    text = json.dumps({"email": "a@b.pl"})
+    for _ in range(times):
+        text = json.dumps(text)
+    unread = []
+
+    alone = redact_event(Event(text.encode()), {"email"}, unread.append)
+    inside = redact_event(Event(json.dumps({"body": text}).encode()), {"email"}, unread.append)
+
+    assert b"a@b.pl" not in alone.data + inside.data
+    assert REDACTED.encode() in alone.data and REDACTED.encode() in inside.data
+    assert unread == []

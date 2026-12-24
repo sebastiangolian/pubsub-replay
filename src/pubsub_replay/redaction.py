@@ -28,8 +28,8 @@ def _plain(name: str) -> str:
 
 
 def redact_text(text: str, keys: Keys) -> str:
-    """Mask ``keys`` in a string that is itself a JSON object or array; return any other string as it is."""
-    if not text.lstrip().startswith(("{", "[")):
+    """Mask ``keys`` in a string that is itself JSON, however many times encoded; return others as is."""
+    if not text.lstrip().startswith(("{", "[", '"')):
         return text
     try:
         masked = redact_json(text.encode("utf-8"), keys)
@@ -49,7 +49,7 @@ class _Members(list):
 def redact_json(data: bytes, keys: Keys) -> bytes | None:
     """Mask ``keys`` anywhere in a JSON object or array and keep everything else as it is written.
 
-    Returns None if ``data`` is not one.
+    Returns None if ``data`` is not one, nor a string that holds one with something to mask.
     """
 
     found = False
@@ -82,9 +82,9 @@ def redact_json(data: bytes, keys: Keys) -> bytes | None:
             parse_int=_Literal,
             parse_constant=_Literal,
         )
-        if not isinstance(value, list):  # objects are lists of members here
-            return None
         masked = dump(mask(value))
+        if not found and not isinstance(value, list):  # objects are lists of members here
+            return None
     except (ValueError, RecursionError):
         return None
     return masked.encode("utf-8") if found else data
