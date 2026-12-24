@@ -1,12 +1,13 @@
-"""Changing one value in recorded messages on their way out, instead of editing the file."""
+"""Finding messages by a value in them, and changing one on the way out, instead of editing the file."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
-from .recording import Event, decode_payload, event_payload, load_exact
+from .recording import Event, decode_payload, event_payload, load_exact, selected_indexes
 
 TEXT_FIELDS = ("message_id", "ordering_key", "publish_time")
 
@@ -48,6 +49,46 @@ def set_value(event: Event, path: str, value: Any) -> Event:
     return replace(event, data=decode_payload("text" if isinstance(value, str) else "json", value))
 
 
+def matching_indexes(
+    events: list[Event], select: str | None = None, where: Mapping[str, Any] | None = None
+) -> list[int]:
+    """The messages picked by number that also have all the values in ``where``, a mapping of paths."""
+    conditions = (where or {}).items()
+    for path, _ in conditions:
+        _check_path(path)
+    return [
+        i
+        for i in selected_indexes(events, select)
+        if all(has_value(events[i], path, value) for path, value in conditions)
+    ]
+
+
+def has_value(event: Event, path: str, value: Any) -> bool:
+    """Whether the value at ``path``, as in ``set_value``, is ``value``. Numbers also match their text."""
+    field, _, rest = path.partition(".")
+    actual: Any
+    if field in TEXT_FIELDS:
+        actual = getattr(event, field)
+    elif field == "attributes":
+        if rest not in event.attributes:
+            return False
+        actual = event.attributes[rest]
+    else:
+        encoding, actual = event_payload(event)
+        if rest and encoding in ("text", "base64"):
+            return False
+        for key in rest.split(".") if rest else []:
+            if isinstance(actual, list) and key.isdecimal() and int(key) < len(actual):
+                actual = actual[int(key)]
+            elif isinstance(actual, dict) and key in actual:
+                actual = actual[key]
+            else:
+                return False
+    if isinstance(actual, bool) or isinstance(value, bool):  # to Python, 1 is the same as true
+        return _to_text(actual) == _to_text(value)
+    return actual == value or _to_text(actual) == _to_text(value)
+
+
 def _check_path(path: str) -> None:
     field, _, rest = path.partition(".")
     if field == "attributes" and rest or field in TEXT_FIELDS and "." not in path:
@@ -55,7 +96,7 @@ def _check_path(path: str) -> None:
     if field == "data" and (path == "data" or all(rest.split("."))):
         return
     raise ValueError(
-        f"cannot set {path!r}: use data, data.<path>, attributes.<name>, {', '.join(TEXT_FIELDS)}"
+        f"cannot use the path {path!r}: use data, data.<path>, attributes.<name>, {', '.join(TEXT_FIELDS)}"
     )
 
 

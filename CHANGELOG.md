@@ -10,6 +10,7 @@
   `--dead-letter`, `--header` and `--no-wrapper`.
 - `replay --set PATH=VALUE`.
 - `show --select` and `show --full`.
+- `--where PATH=VALUE` in `show` and `replay` picks messages by an attribute or a value in the payload.
 - `replay_events` for Python, also as a pytest fixture.
 - `record --append` and `--overwrite`, the same for `tap`.
 - Topics and subscriptions can be given by name in `record` and `replay`.

@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from pubsub_replay.edit import parse_assignment, set_value
+from pubsub_replay.edit import has_value, matching_indexes, parse_assignment, set_value
 from pubsub_replay.recording import Event
 from pubsub_replay.schemas import Schema
 
@@ -33,7 +33,7 @@ def test_parse_assignment(text, expected):
     "text", ["data.x", "=1", "user.id=1", "attributes=1", "data..x=1", "ordering_key.x=1"]
 )
 def test_parse_assignment_refuses_other_paths(text):
-    with pytest.raises(ValueError, match="PATH=VALUE|cannot set"):
+    with pytest.raises(ValueError, match="PATH=VALUE|cannot use the path"):
         parse_assignment(text)
 
 
@@ -87,3 +87,48 @@ def test_set_refuses_a_number_that_is_not_json():
 
 def test_none_empties_a_text_field():
     assert set_value(Event(b"x", message_id="1"), "message_id", None) == Event(b"x")
+
+
+EVENTS = [
+    Event(b'{"id": 1, "ok": true, "tags": ["a", {"b": null}]}', {"event": "created", "a.b": "x"}, "k", "10"),
+    Event(b'{"id": "1", "ok": 1, "price": 5.0}', {"event": "deleted"}, "", "11"),
+    Event(b"plain", {"event": "created"}),
+    Event(b"\xff"),
+]
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ("attributes.event=created", [0, 2]),
+        ("attributes.a.b=x", [0]),
+        ("attributes.missing=", []),
+        ("data.id=1", [0, 1]),
+        ("data.ok=true", [0]),
+        ("data.ok=1", [1]),
+        ("data.price=5", [1]),
+        ("data.tags.0=a", [0]),
+        ("data.tags.1.b=null", [0]),
+        ("data.tags.7=a", []),
+        ('data.tags=["a", {"b": null}]', [0]),
+        ("data=plain", [2]),
+        ("ordering_key=k", [0]),
+        ("ordering_key=", [1, 2, 3]),
+        ("message_id=11", [1]),
+    ],
+)
+def test_where_finds_messages_by_a_value(condition, expected):
+    assert matching_indexes(EVENTS, where=dict([parse_assignment(condition)])) == expected
+
+
+def test_where_and_select_have_to_match_both():
+    where = {"attributes.event": "created", "data.id": 1}
+
+    assert matching_indexes(EVENTS, "0-2", where) == [0]
+    assert matching_indexes(EVENTS, "1-2", where) == []
+
+
+def test_where_reads_a_payload_with_a_schema():
+    schema = Schema("s", "protobuf", 'syntax = "proto3"; message A { int64 id = 1; }')
+
+    assert has_value(Event(schema.codec.encode({"id": 7}), schema=schema), "data.id", 7)

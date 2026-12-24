@@ -180,3 +180,8 @@ def test_recordings_can_be_given_as_text_paths(tmp_path):
     write_recording(path, EVENTS)
 
     assert read_recording(path) == EVENTS
+
+
+def test_where_that_finds_nothing_is_an_error_and_not_a_test_that_passes():
+    with pytest.raises(ValueError, match="no message has attributes.event=creatd"):
+        replay_events([Event(b"x", {"event": "created"})], "http://x", where={"attributes.event": "creatd"})

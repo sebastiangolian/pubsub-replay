@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
-from .edit import set_value
+from .edit import matching_indexes, set_value
 from .push import (
     ACK_STATUSES,
     DEFAULT_SUBSCRIPTION,
@@ -18,7 +18,7 @@ from .push import (
     unwrapped_headers,
     with_message_id,
 )
-from .recording import Event, iter_selected, read_recording
+from .recording import Event, read_recording
 from .replay import Answer, Delivery, RetryPolicy, Sender, build_plan, deliver
 
 
@@ -76,6 +76,7 @@ def replay_events(
     path: str = "",
     *,
     select: str | None = None,
+    where: Mapping[str, Any] | None = None,
     set: Mapping[str, Any] | None = None,
     duplicate: int = 1,
     shuffle: bool = False,
@@ -98,7 +99,16 @@ def replay_events(
         assert all(delivery.acked for delivery in replay_events("events.jsonl", client, "/push", duplicate=2))
     """
     events = recording if isinstance(recording, list) else read_recording(Path(recording))
-    plan = prepare(events, select=select, set=set, duplicate=duplicate, shuffle=shuffle, seed=seed, push=True)
+    plan = prepare(
+        events,
+        select=select,
+        where=where,
+        set=set,
+        duplicate=duplicate,
+        shuffle=shuffle,
+        seed=seed,
+        push=True,
+    )
     common: dict[str, Any] = {
         "subscription": subscription,
         "headers": headers,
@@ -120,6 +130,7 @@ def prepare(
     events: list[Event],
     *,
     select: str | None = None,
+    where: Mapping[str, Any] | None = None,
     set: Mapping[str, Any] | None = None,
     duplicate: int = 1,
     shuffle: bool = False,
@@ -127,8 +138,11 @@ def prepare(
     push: bool = False,
 ) -> list[Event]:
     """Select, change and repeat events: the part of a replay that comes before sending."""
+    indexes = matching_indexes(events, select, where)
+    if where and not indexes:  # a test that delivers nothing would pass
+        raise ValueError(f"no message has {', '.join(f'{path}={value}' for path, value in where.items())}")
     chosen = []
-    for event in iter_selected(events, select):
+    for event in (events[i] for i in indexes):
         for path, value in (set or {}).items():
             event = set_value(event, path, value)
         # For push, ids are given before duplicating, so that the copies share one.
