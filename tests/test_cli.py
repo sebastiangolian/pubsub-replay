@@ -8,8 +8,9 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from pubsub_replay import pubsub
-from pubsub_replay.cli import _cmd_cleanup, _path, _use_region, main, moment
+from pubsub_replay import connection, publish, pubsub
+from pubsub_replay.cli import main, moment
+from pubsub_replay.commands import _path, _use_region, cleanup
 from pubsub_replay.recording import Event, read_recording
 from pubsub_replay.schemas import Schema
 
@@ -105,7 +106,7 @@ def topics_fixture():
 
 
 def test_format_topics_shows_subscriptions_and_their_kind():
-    from pubsub_replay.cli import format_topics
+    from pubsub_replay.commands import format_topics
 
     assert format_topics(topics_fixture(), numbered=True) == (
         "[1] course-events  (2 subscription(s))\n"
@@ -116,7 +117,7 @@ def test_format_topics_shows_subscriptions_and_their_kind():
 
 
 def test_choose_topic_by_number_after_filtering(capsys):
-    from pubsub_replay.cli import choose_topic
+    from pubsub_replay.commands import choose_topic
 
     answers = iter(["user", "1"])
     chosen = choose_topic(topics_fixture(), ask=lambda prompt: next(answers))
@@ -127,7 +128,7 @@ def test_choose_topic_by_number_after_filtering(capsys):
 
 
 def test_choose_topic_cancels_on_empty_answer():
-    from pubsub_replay.cli import choose_topic
+    from pubsub_replay.commands import choose_topic
 
     assert choose_topic(topics_fixture(), ask=lambda prompt: "") is None
 
@@ -135,7 +136,7 @@ def test_choose_topic_cancels_on_empty_answer():
 def test_choose_topic_without_a_terminal_fails_clearly():
     import pytest
 
-    from pubsub_replay.cli import choose_topic
+    from pubsub_replay.commands import choose_topic
 
     def no_input(prompt):
         raise EOFError
@@ -159,9 +160,9 @@ def test_tap_subscription_name_is_unique_and_valid():
 @pytest.fixture
 def detected_regions(monkeypatch):
     asked = []
-    monkeypatch.setattr(pubsub, "_api_endpoint", None)
+    monkeypatch.setattr(connection, "_api_endpoint", None)
     monkeypatch.delenv("PUBSUB_EMULATOR_HOST", raising=False)
-    monkeypatch.setattr(pubsub, "required_region", lambda topic: asked.append(topic) or "europe-west3")
+    monkeypatch.setattr(connection, "required_region", lambda topic: asked.append(topic) or "europe-west3")
     return asked
 
 
@@ -169,7 +170,7 @@ def test_region_is_detected_from_the_topic(detected_regions, capsys):
     _use_region(argparse.Namespace(region=None), "projects/p/topics/orders")
 
     assert detected_regions == ["projects/p/topics/orders"]
-    assert pubsub._api_endpoint == "europe-west3-pubsub.googleapis.com:443"
+    assert connection._api_endpoint == "europe-west3-pubsub.googleapis.com:443"
     assert "orders only accepts publish and pull in europe-west3" in capsys.readouterr().out
 
 
@@ -177,7 +178,7 @@ def test_region_option_wins_over_detection(detected_regions):
     _use_region(argparse.Namespace(region="europe-west1"), "projects/p/topics/orders")
 
     assert detected_regions == []
-    assert pubsub._api_endpoint == "europe-west1-pubsub.googleapis.com:443"
+    assert connection._api_endpoint == "europe-west1-pubsub.googleapis.com:443"
 
 
 def test_region_is_not_detected_against_the_emulator(detected_regions, monkeypatch):
@@ -186,7 +187,7 @@ def test_region_is_not_detected_against_the_emulator(detected_regions, monkeypat
     _use_region(argparse.Namespace(region=None), "projects/p/topics/orders")
 
     assert detected_regions == []
-    assert pubsub._api_endpoint is None
+    assert connection._api_endpoint is None
 
 
 @pytest.fixture
@@ -194,7 +195,7 @@ def tap_leftovers(monkeypatch):
     deleted = []
     names = ["projects/p/subscriptions/pubsub-replay-tap-orders-1a2b3c"]
     taps = [pubsub.TapSubscription(names[0], datetime.now(UTC) - timedelta(minutes=95))]
-    monkeypatch.setattr(pubsub, "connect", lambda emulator: None)
+    monkeypatch.setattr(connection, "connect", lambda emulator: None)
     monkeypatch.setattr(pubsub, "list_tap_subscriptions", lambda project: taps)
     monkeypatch.setattr(pubsub, "delete_subscriptions", deleted.extend)
     return names, deleted
@@ -205,7 +206,7 @@ def test_cleanup_deletes_tap_subscriptions_only_when_confirmed(tap_leftovers, an
     names, deleted = tap_leftovers
     args = argparse.Namespace(project="p", yes=False, emulator=None)
 
-    assert _cmd_cleanup(args, ask=lambda prompt: answer) == code
+    assert cleanup(args, ask=lambda prompt: answer) == code
     assert deleted == (names if deletes else [])
 
 
@@ -222,7 +223,7 @@ def test_cleanup_without_a_terminal_needs_yes(tap_leftovers, capsys):
         raise EOFError
 
     with pytest.raises(ValueError, match="pass --yes"):
-        _cmd_cleanup(argparse.Namespace(project="p", yes=False, emulator=None), ask=no_input)
+        cleanup(argparse.Namespace(project="p", yes=False, emulator=None), ask=no_input)
     assert tap_leftovers[1] == []
 
 
@@ -238,8 +239,8 @@ def pulled(monkeypatch):
             yield event
 
     monkeypatch.setenv("PUBSUB_EMULATOR_HOST", "localhost:1")
-    monkeypatch.setattr(pubsub, "connect", lambda emulator: None)
-    monkeypatch.setattr(pubsub, "subscription_topic", lambda subscription: None)
+    monkeypatch.setattr(connection, "connect", lambda emulator: None)
+    monkeypatch.setattr(connection, "subscription_topic", lambda subscription: None)
     monkeypatch.setattr(pubsub, "pull_events", pull)
     return events
 
@@ -325,10 +326,10 @@ def test_a_replay_that_stops_half_way_says_how_far_it_got(tmp_path, monkeypatch,
         report(0, plan[0], "published as 1")
         raise ConnectionError("gone")
 
-    monkeypatch.setattr(pubsub, "connect", lambda emulator: None)
-    monkeypatch.setattr(pubsub, "required_region", lambda topic: None)
-    monkeypatch.setattr(pubsub.TopicPublisher, "__init__", lambda self, topic: None)
-    monkeypatch.setattr(pubsub.TopicPublisher, "send_all", send_all)
+    monkeypatch.setattr(connection, "connect", lambda emulator: None)
+    monkeypatch.setattr(connection, "required_region", lambda topic: None)
+    monkeypatch.setattr(publish.TopicPublisher, "__init__", lambda self, topic: None)
+    monkeypatch.setattr(publish.TopicPublisher, "send_all", send_all)
     file = write(tmp_path / "events.jsonl", {"data": "a"}, {"data": "b"})
 
     assert main(["replay", file, "--topic", "projects/p/topics/t"]) == 1

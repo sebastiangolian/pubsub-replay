@@ -1,21 +1,17 @@
-"""Thin wrappers around the Pub/Sub client: listing topics, tapping them, pulling and publishing.
-
-``google.cloud.pubsub_v1`` is imported lazily so that ``show`` and the tests of the pure logic
-work without touching gRPC.
-"""
+"""Listing topics, tapping them, and pulling messages."""
 
 from __future__ import annotations
 
 import os
 import re
 import secrets
-import socket
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
+from .connection import client_options
 from .recording import Event
 from .schemas import Schema
 
@@ -47,106 +43,6 @@ def short_name(path: str) -> str:
     return path.rsplit("/", 1)[-1]
 
 
-def use_emulator(host: str | None) -> None:
-    """Point the Pub/Sub clients at an emulator; they read PUBSUB_EMULATOR_HOST when created."""
-    if host:
-        os.environ["PUBSUB_EMULATOR_HOST"] = host
-
-
-def connect(emulator: str | None) -> None:
-    """Choose the emulator or Google Cloud and check that it can be used at all.
-
-    The Pub/Sub clients keep retrying when the emulator is down or the credentials have expired, so without
-    this check a command would hang for minutes and then fail with a gRPC error.
-    """
-    use_emulator(emulator)
-    if host := os.environ.get("PUBSUB_EMULATOR_HOST"):
-        _check_emulator(host)
-    else:
-        _check_credentials()
-
-
-def _check_emulator(address: str) -> None:
-    host, _, port = address.rpartition(":")
-    if not host or "/" in host or not port.isdigit():
-        raise ConnectionError(f"the emulator address must be HOST:PORT, got {address!r}")
-    try:
-        socket.create_connection((host.strip("[]"), int(port)), timeout=3).close()
-    except (OSError, OverflowError) as e:
-        raise ConnectionError(
-            f"no Pub/Sub emulator answers at {address} ({e}); start it, or unset PUBSUB_EMULATOR_HOST"
-            " to use Google Cloud"
-        ) from e
-
-
-def _check_credentials() -> None:
-    import google.auth
-    from google.auth import exceptions
-    from google.auth.transport.requests import Request
-
-    login = "run `gcloud auth application-default login`"
-    try:
-        credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/pubsub"])
-        credentials.refresh(Request())
-    except exceptions.DefaultCredentialsError:
-        raise PermissionError(f"no Google Cloud credentials: {login}, or pass --emulator") from None
-    except exceptions.RefreshError as e:
-        raise PermissionError(
-            f"Google Cloud did not accept your credentials: {login} ({e.args[0]})"
-        ) from None
-    except exceptions.TransportError as e:
-        raise ConnectionError(f"cannot reach Google Cloud: {e}") from None
-
-
-_api_endpoint: str | None = None
-
-
-def use_region(region: str | None) -> None:
-    """Send the clients created from now on to the regional endpoint of ``region`` (None: the global one).
-
-    Topics whose message storage policy enforces it in transit accept publish and pull only there.
-    """
-    global _api_endpoint
-    _api_endpoint = f"{region}-pubsub.googleapis.com:443" if region else None
-
-
-def _client_options() -> dict | None:
-    return {"api_endpoint": _api_endpoint} if _api_endpoint else None
-
-
-def required_region(topic: str) -> str | None:
-    """The region a topic's storage policy forces publish and pull into, or None if any endpoint works.
-
-    Returns None as well when the topic cannot be read (missing, or no ``pubsub.topics.get`` permission),
-    so the command goes on and reports the real error, if any, from the call that needs the topic.
-    """
-    from google.api_core import exceptions
-    from google.cloud import pubsub_v1
-
-    with pubsub_v1.PublisherClient(client_options=_client_options()) as publisher:
-        try:
-            policy = publisher.get_topic(request={"topic": topic}).message_storage_policy
-        except (exceptions.NotFound, exceptions.PermissionDenied):
-            return None
-    if policy.enforce_in_transit and policy.allowed_persistence_regions:
-        return policy.allowed_persistence_regions[0]
-    return None
-
-
-def subscription_topic(subscription: str) -> str | None:
-    """The subscription's topic, or None when it cannot be read (``roles/pubsub.subscriber`` cannot)."""
-    from google.api_core import exceptions
-    from google.cloud import pubsub_v1
-
-    subscriber = pubsub_v1.SubscriberClient(client_options=_client_options())
-    try:
-        return subscriber.get_subscription(request={"subscription": subscription}).topic
-    except (exceptions.NotFound, exceptions.PermissionDenied):
-        return None
-    finally:
-        subscriber.close()
-
-
 def _timestamp(publish_time) -> str:
     if not publish_time:
         return ""
@@ -167,12 +63,12 @@ def list_topics(project: str) -> list[TopicInfo]:
     """All topics of ``project`` with their subscriptions, sorted by name (two paginated API calls)."""
     from google.cloud import pubsub_v1
 
-    with pubsub_v1.PublisherClient(client_options=_client_options()) as publisher:
+    with pubsub_v1.PublisherClient(client_options=client_options()) as publisher:
         topics = {
             topic.name: TopicInfo(topic.name)
             for topic in publisher.list_topics(request={"project": f"projects/{project}"})
         }
-    subscriber = pubsub_v1.SubscriberClient(client_options=_client_options())
+    subscriber = pubsub_v1.SubscriberClient(client_options=client_options())
     try:
         for subscription in subscriber.list_subscriptions(request={"project": f"projects/{project}"}):
             if subscription.topic in topics:  # skips subscriptions whose topic was deleted
@@ -206,7 +102,7 @@ def temporary_subscription(topic: str, *, filter: str = "", since: datetime | No
     """
     from google.cloud import pubsub_v1
 
-    subscriber = pubsub_v1.SubscriberClient(client_options=_client_options())
+    subscriber = pubsub_v1.SubscriberClient(client_options=client_options())
     if since:
         _check_retention(topic, since)
     # Messages with an ordering key are then recorded in order. The emulator cannot seek such a subscription.
@@ -243,7 +139,7 @@ def temporary_subscription(topic: str, *, filter: str = "", since: datetime | No
 def _check_retention(topic: str, since: datetime) -> None:
     from google.cloud import pubsub_v1
 
-    with pubsub_v1.PublisherClient(client_options=_client_options()) as publisher:
+    with pubsub_v1.PublisherClient(client_options=client_options()) as publisher:
         retention = publisher.get_topic(request={"topic": topic}, timeout=30).message_retention_duration
     if not retention:
         raise ValueError(
@@ -259,7 +155,7 @@ def list_tap_subscriptions(project: str) -> list[TapSubscription]:
     from google.cloud import pubsub_v1
 
     prefix = f"projects/{project}/subscriptions/{TAP_PREFIX}-"
-    with pubsub_v1.SubscriberClient(client_options=_client_options()) as subscriber:
+    with pubsub_v1.SubscriberClient(client_options=client_options()) as subscriber:
         return sorted(
             (
                 TapSubscription(subscription.name, _started(subscription.labels.get("started", "")))
@@ -280,7 +176,7 @@ def _started(label: str) -> datetime | None:
 def delete_subscriptions(names: list[str]) -> None:
     from google.cloud import pubsub_v1
 
-    with pubsub_v1.SubscriberClient(client_options=_client_options()) as subscriber:
+    with pubsub_v1.SubscriberClient(client_options=client_options()) as subscriber:
         for name in names:
             subscriber.delete_subscription(request={"subscription": name})
 
@@ -305,7 +201,7 @@ def pull_events(
     from google.api_core import exceptions
     from google.cloud import pubsub_v1
 
-    subscriber = pubsub_v1.SubscriberClient(client_options=_client_options())
+    subscriber = pubsub_v1.SubscriberClient(client_options=client_options())
     seen: set[str] = set()
     held: list[str] = []  # ack ids of messages that go back to the subscription
     last_message_at = time.monotonic()
@@ -389,7 +285,7 @@ def fetch_schema(name: str) -> Schema:
             transport=SchemaServiceGrpcTransport(channel=grpc.insecure_channel(emulator))
         )
     else:
-        client = SchemaServiceClient(client_options=_client_options())
+        client = SchemaServiceClient(client_options=client_options())
     with client:
         schema = client.get_schema(name=name, timeout=30)
     avro = schema.type_ == PubsubSchema.Type.AVRO
@@ -418,8 +314,9 @@ def with_schemas(
             name += f"@{revision}"
         if name not in schemas:
             try:
-                schemas[name] = (fetch or fetch_schema)(name)
-                _ = schemas[name].codec
+                fetched = (fetch or fetch_schema)(name)
+                _ = fetched.codec  # fails here, once, if the definition cannot be used
+                schemas[name] = fetched
             except (GoogleAPIError, ValueError) as e:
                 schemas[name] = None
                 warn(f"payloads with the schema {name} are kept as base64: {e}")
@@ -431,89 +328,3 @@ def with_schemas(
             warn(f"message {event.message_id} is kept as base64: {e}")
             schema = None
         yield replace(event, schema=schema)
-
-
-class TopicPublisher:
-    """Publishes events to a topic, keeping attributes and ordering keys."""
-
-    # Pub/Sub accepts 1000 messages and 10 MB in one request.
-    BATCH_MESSAGES = 100
-    BATCH_BYTES = 5_000_000
-
-    def __init__(self, topic: str):
-        from google.cloud import pubsub_v1
-
-        self.topic = topic
-        self._client = pubsub_v1.PublisherClient(client_options=_client_options())
-
-    def send_all(
-        self,
-        plan: list[Event],
-        *,
-        delay: float = 0.0,
-        report: Callable[[int, Event, str], None] = lambda i, event, result: None,
-        sleep: Callable[[float], None] = time.sleep,
-    ) -> None:
-        """Publish in order: one by one with a ``delay``, otherwise many messages per request."""
-        for i, event in enumerate(plan):
-            if not event.data and not publishable_attributes(event.attributes)[0]:
-                raise ValueError(f"message {i + 1} of {len(plan)} has no data and no attributes to publish")
-        sent = 0
-        for batch in self._batches(plan, 1 if delay else self.BATCH_MESSAGES):
-            if sent and delay:
-                sleep(delay)
-            for event, message_id in zip(batch, self._publish(batch), strict=True):
-                dropped = publishable_attributes(event.attributes)[1]
-                note = f" (left out reserved attributes: {', '.join(dropped)})" if dropped else ""
-                report(sent, event, f"published as {message_id}{note}")
-                sent += 1
-
-    def _batches(self, plan: list[Event], max_messages: int) -> Iterator[list[Event]]:
-        """Split ``plan`` without reordering it; one request may only hold one ordering key."""
-        batch: list[Event] = []
-        size = 0
-        for event in plan:
-            if batch and (
-                len(batch) == max_messages
-                or event.ordering_key != batch[0].ordering_key
-                or size + len(event.data) > self.BATCH_BYTES
-            ):
-                yield batch
-                batch, size = [], 0
-            batch.append(event)
-            size += len(event.data)
-        if batch:
-            yield batch
-
-    def _publish(self, batch: list[Event]) -> list[str]:
-        from google.api_core import exceptions
-        from google.api_core.retry import Retry, if_exception_type
-        from google.pubsub_v1 import PublisherClient, PubsubMessage
-
-        messages = [
-            PubsubMessage(
-                data=event.data,
-                attributes=publishable_attributes(event.attributes)[0],
-                ordering_key=event.ordering_key,
-            )
-            for event in batch
-        ]
-        # The generated method, because pubsub_v1's own ``publish`` takes attributes as keyword arguments
-        # and so cannot send one named "topic" or "timeout".
-        response = PublisherClient.publish(
-            self._client,
-            topic=self.topic,
-            messages=messages,
-            retry=Retry(if_exception_type(exceptions.ServiceUnavailable, exceptions.Aborted), timeout=30),
-            timeout=30,
-        )
-        return list(response.message_ids)
-
-
-def publishable_attributes(attributes: dict[str, str]) -> tuple[dict[str, str], list[str]]:
-    """Split off the attributes Pub/Sub rejects on publish: keys starting with ``goog``.
-
-    Messages from topics with a schema carry ``googclient_schemaname`` and similar, added by Pub/Sub itself.
-    """
-    kept = {k: v for k, v in attributes.items() if not k.startswith("goog")}
-    return kept, sorted(k for k in attributes if k.startswith("goog"))

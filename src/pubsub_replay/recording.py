@@ -139,7 +139,7 @@ def record_to_event(record: Any, schemas: dict[str, Schema] | None = None) -> Ev
         raise ValueError('"attributes" must be an object')
     schema = None
     if encoding in CODECS:
-        schema = (schemas or {}).get(record.get("schema"))
+        schema = (schemas or {}).get(str(record.get("schema")))
         if schema is None or schema.type != encoding:
             raise ValueError(f'"schema" must name the {encoding} schema on another line of the file')
         data = schema.codec.encode(value)
