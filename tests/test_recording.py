@@ -5,6 +5,8 @@ import pytest
 from pubsub_replay.recording import (
     REDACTED,
     Event,
+    can_redact,
+    check_output,
     encode_payload,
     iter_selected,
     read_recording,
@@ -113,5 +115,163 @@ def test_selection_picks_indexes_and_ranges():
 
 
 def test_selection_out_of_range_fails():
-    with pytest.raises(IndexError, match="out of range"):
+    with pytest.raises(IndexError, match="message 1 does not exist"):
         list(iter_selected([Event(b"a")], "1"))
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'{"price": 0.12345678901234567890}',
+        b'{"big": 1e999}',
+        b'{"nan": NaN}',
+        b'{"a": 1, "a": 2}',
+        b'{"half": "\\ud800"}',
+        b"[" * 100_000,
+    ],
+)
+def test_json_that_python_would_change_is_kept_as_text(tmp_path, data):
+    path = tmp_path / "events.jsonl"
+
+    write_recording(path, [Event(data)])
+
+    assert json.loads(path.read_text())["encoding"] == "text"
+    assert read_recording(path)[0].data == data
+
+
+@pytest.mark.parametrize(
+    "data", [b'{"n": 1.10, "big": 12345678901234567890}', b'{"s": "\\u00f3 \\ud83d\\ude00"}']
+)
+def test_ordinary_json_stays_editable(tmp_path, data):
+    path = tmp_path / "events.jsonl"
+
+    write_recording(path, [Event(data)])
+
+    assert json.loads(path.read_text())["encoding"] == "json"
+    assert json.loads(read_recording(path)[0].data) == json.loads(data)
+
+
+@pytest.mark.parametrize(
+    ("line", "error"),
+    [
+        ("[1, 2]", "expected a JSON object"),
+        ('{"encoding": "text"}', '"data" is missing'),
+        ('{"encoding": "base64", "data": "@@@"}', "not valid base64"),
+        ('{"encoding": "base64", "data": "YQ"}', "not valid base64"),
+        ('{"encoding": "text", "data": {"a": 1}}', "must be a string"),
+        ('{"encoding": "yaml", "data": "a"}', "unknown \"encoding\": 'yaml'"),
+        ('{"data": "a", "atributes": {}}', "unknown field\\(s\\): atributes"),
+        ('{"data": "a", "attributes": ["x"]}', '"attributes" must be an object'),
+        ('{"data": "a", "attributes": {"x": null}}', 'attribute "x" must be a string'),
+        ('{"data": "a", "ordering_key": {}}', '"ordering_key" must be a string'),
+    ],
+)
+def test_mistakes_in_a_hand_written_line_are_reported(tmp_path, line, error):
+    path = tmp_path / "events.jsonl"
+    path.write_text(line + "\n")
+
+    with pytest.raises(ValueError, match=f"events.jsonl:1: .*{error}"):
+        read_recording(path)
+
+
+def test_a_file_that_is_not_text_is_reported(tmp_path):
+    path = tmp_path / "events.jsonl"
+    path.write_bytes(b"\xff\xfe")
+
+    with pytest.raises(ValueError, match="not UTF-8"):
+        read_recording(path)
+
+
+def test_hand_written_line_can_leave_out_the_encoding_and_use_bare_values(tmp_path):
+    path = tmp_path / "events.jsonl"
+    path.write_text(
+        '{"data": {"n": 1}}\n{"data": "hi", "message_id": 5, "ordering_key": null, '
+        '"attributes": {"on": true}}\n'
+    )
+
+    assert read_recording(path) == [Event(b'{"n":1}'), Event(b"hi", {"on": "true"}, "", "5")]
+
+
+def failing_pull(*events):
+    yield from events
+    raise ValueError("pull failed")
+
+
+def test_a_pull_that_fails_or_finds_nothing_keeps_the_existing_file(tmp_path):
+    path = tmp_path / "events.jsonl"
+    path.write_text("precious\n")
+
+    with pytest.raises(ValueError, match="pull failed"):
+        write_recording(path, failing_pull())
+    assert write_recording(path, []) == 0
+
+    assert path.read_text() == "precious\n"
+
+
+def test_messages_recorded_before_a_failure_are_kept(tmp_path):
+    path = tmp_path / "events.jsonl"
+
+    with pytest.raises(ValueError, match="pull failed"):
+        write_recording(path, failing_pull(Event(b"one")))
+
+    assert [e.data for e in read_recording(path)] == [b"one"]
+
+
+@pytest.mark.parametrize("ending", ["", "\n"])
+def test_append_adds_after_the_last_line(tmp_path, ending):
+    path = tmp_path / "events.jsonl"
+    path.write_text('{"data": "one"}' + ending)
+
+    write_recording(path, [Event(b"two")], append=True)
+
+    assert [e.data for e in read_recording(path)] == [b"one", b"two"]
+
+
+def test_check_output_guards_an_existing_recording(tmp_path):
+    path = tmp_path / "events.jsonl"
+    check_output(path)
+    path.touch()
+    check_output(path)
+    path.write_text("precious\n")
+
+    with pytest.raises(ValueError, match="--append or --overwrite"):
+        check_output(path)
+    check_output(path, append=True)
+    check_output(path, overwrite=True)
+    with pytest.raises(ValueError, match="does not exist"):
+        check_output(tmp_path / "missing" / "events.jsonl")
+    with pytest.raises(ValueError, match="is a directory"):
+        check_output(tmp_path)
+
+
+def test_redact_keeps_the_exact_bytes_when_there_is_nothing_to_mask():
+    event = Event(b'{ "spaced" :  0.12345678901234567890 }')
+
+    assert redact_event(event, {"email"}) == event
+
+
+def test_redact_reaches_into_json_that_is_stored_as_text():
+    event = Event(b'{"email": "a@b.pl", "price": 0.12345678901234567890}')
+
+    assert b"a@b.pl" not in redact_event(event, {"email"}).data
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"), [(b'{"a": 1}', True), (b"", True), (b"email=a@b.pl", False), (b"\x0a\xff", False)]
+)
+def test_can_redact_tells_which_payloads_redaction_understands(data, expected):
+    assert can_redact(Event(data)) is expected
+
+
+def test_selection_can_run_to_the_end():
+    events = [Event(str(i).encode()) for i in range(5)]
+
+    assert [e.data for e in iter_selected(events, "0,3-")] == [b"0", b"3", b"4"]
+
+
+@pytest.mark.parametrize(
+    ("selection", "error"), [("abc", "cannot read"), ("-1", "cannot read"), ("2-0", "backwards")]
+)
+def test_a_selection_that_makes_no_sense_fails(selection, error):
+    with pytest.raises(ValueError, match=error):
+        list(iter_selected([Event(b"a")] * 3, selection))

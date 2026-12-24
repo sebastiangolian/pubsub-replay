@@ -50,11 +50,11 @@ pubsub-replay replay events.jsonl --push http://localhost:8080/pubsub/push --dup
 | Command | Options |
 | --- | --- |
 | `topics` | `--project ID`, `--match TEXT`, `--emulator HOST:PORT` |
-| `tap [TOPIC]` | `--project ID`, `--match TEXT` (narrows the pick list), `-o FILE` (default `<topic>-<timestamp>.jsonl`), `--max N` (default 100), `--idle-timeout SEC` (default: until Ctrl+C), `--redact KEY`, `--raw`, `--region R`, `--emulator HOST:PORT` |
+| `tap [TOPIC]` | `--project ID`, `--match TEXT` (narrows the pick list), `-o FILE` (default `<topic>-<timestamp>.jsonl`), `--append` \| `--overwrite`, `--max N` (default 100), `--idle-timeout SEC` (default: until Ctrl+C), `--redact KEY`, `--raw`, `--region R`, `--emulator HOST:PORT` |
 | `cleanup` | `--project ID`, `--yes` (do not ask), `--emulator HOST:PORT` |
-| `record SUBSCRIPTION -o FILE` | `--max N` (default 100), `--ack`, `--idle-timeout SEC` (stop after N seconds without messages), `--redact KEY` (repeatable), `--raw`, `--region R`, `--emulator HOST:PORT` |
+| `record SUBSCRIPTION -o FILE` | `--append` \| `--overwrite`, `--max N` (default 100), `--ack`, `--idle-timeout SEC` (stop after N seconds without messages), `--redact KEY` (repeatable), `--raw`, `--region R`, `--emulator HOST:PORT` |
 | `show FILE` | `--width N` |
-| `replay FILE --topic T \| --push URL` | `--select 0,2-4`, `--duplicate N`, `--shuffle`, `--seed N`, `--delay SEC`, `--dry-run`, `--subscription NAME` (sent in push envelopes), `--region R`, `--emulator HOST:PORT` |
+| `replay FILE --topic T \| --push URL` | `--select 0,2-4,7-`, `--duplicate N`, `--shuffle`, `--seed N`, `--delay SEC`, `--dry-run`, `--subscription NAME` (sent in push envelopes), `--region R`, `--emulator HOST:PORT` |
 
 The `--emulator` option sets `PUBSUB_EMULATOR_HOST`, so you can also export that variable instead. When it is set,
 every command talks to the emulator, so unset it before working with a real project.
@@ -92,10 +92,15 @@ Each line holds one message, see [examples/course-events.jsonl](examples/course-
 - `encoding` says how `data` is stored. `json` means a parsed JSON object or array, so you can edit it directly.
   `text` means a UTF-8 string. `base64` is used for anything else, or for every message with `--raw`.
 - A `json` payload is written back without whitespace when it is replayed. The value stays the same, but the bytes
-  can differ. Record with `--raw` if the exact bytes matter.
-- Only `encoding` and `data` are required, so you can also write messages by hand.
+  can differ. Record with `--raw` if the exact bytes matter. JSON that would not survive the round trip, such as
+  numbers with more digits than a float holds or repeated keys, is stored as `text`.
+- Only `data` is required, so you can also write messages by hand. Without `encoding`, an object or array is `json`
+  and a string is `text`. A misspelled field or a value of the wrong type is an error that names the line.
 - Blank lines and lines that start with `//` are skipped, which lets you turn off a message without deleting it.
+- `record` and `tap` do not touch a file that already holds messages unless you pass `--append` or `--overwrite`,
+  and even then only once the first message arrives.
 - `--redact KEY` masks that key in attributes and anywhere in JSON payloads before anything is written to disk.
+  It cannot look inside other payloads and warns when it meets one.
   Recordings are git-ignored by default (`*.jsonl`) because they can contain real data.
 
 ## Push delivery
