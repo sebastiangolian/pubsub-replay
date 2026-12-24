@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from pubsub_replay import connection, publish, pubsub
-from pubsub_replay.cli import main, moment
+from pubsub_replay.cli import main, moment, run
 from pubsub_replay.commands import _path, _use_region, cleanup
 from pubsub_replay.recording import Event, read_recording, write_recording
 from pubsub_replay.redaction import REDACTED
@@ -657,3 +657,15 @@ def test_a_second_ctrl_c_does_not_wait_for_the_consumer(tmp_path):
     assert process.returncode == 130
     assert "2 message(s): 0 acked, 0 not acked, 2 unfinished" in output
     assert [e.data for e in read_recording(dead)] == [b"a", b"b"]
+
+
+def test_the_exit_code_after_ctrl_c_does_not_depend_on_an_open_stdout(monkeypatch):
+    codes = []
+    monkeypatch.setattr("pubsub_replay.cli.main", lambda: 130)
+    monkeypatch.setattr("os._exit", lambda code: codes.append(code))
+    monkeypatch.setattr(sys, "stdout", None)
+
+    with pytest.raises(SystemExit):  # goes on here only because _exit was replaced
+        run()
+
+    assert codes == [130]

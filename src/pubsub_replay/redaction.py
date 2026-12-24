@@ -71,13 +71,22 @@ def redact_text(text: str, keys: Keys) -> str:
         masked = _redact_json(text, keys)
         if masked is not None:
             return masked
-    return REDACTED if any(match[1] in keys for match in _KEY.finditer(text)) else text
+    return REDACTED if any(_unescaped(match[1]) in keys for match in _KEY.finditer(text)) else text
+
+
+def redact_bytes(data: bytes, keys: Keys) -> bytes:
+    """``redact_text`` for text in a binary field."""
+    return redact_text(data.decode("utf-8", "surrogateescape"), keys).encode("utf-8", "surrogateescape")
+
+
+def _unescaped(key: str) -> str:
+    return re.sub(r"\\+u([0-9a-fA-F]{4})", lambda match: chr(int(match[1], 16)), key).rstrip("\\")
 
 
 # What may stand around JSON values: white space, a byte order mark, NUL.
 _GAP = re.compile("[\\s\ufeff\0]*")
 # A key as it looks in JSON, possibly encoded several times.
-_KEY = re.compile(r'"([^"\\]+)\\*"\s*:')
+_KEY = re.compile(r'"([^"]+)"(?:\s|\\+[nrt])*:')
 
 
 class _Literal(str):

@@ -18,7 +18,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Protocol
 
-from .redaction import REDACTED, Keys, redact_json
+from .redaction import REDACTED, Keys, redact_bytes, redact_json
 
 
 class Codec(Protocol):
@@ -214,8 +214,8 @@ def _open_base64(text: Any, keys: Keys) -> Any:
         return text
     # JSON may use either alphabet and leave out the padding.
     data = base64.urlsafe_b64decode(text.replace("+", "-").replace("/", "_") + "=" * (-len(text) % 4))
-    masked = redact_json(data, keys)
-    return text if masked in (None, data) else base64.b64encode(masked or b"").decode()
+    masked = redact_bytes(data, keys)
+    return text if masked == data else base64.b64encode(masked).decode()
 
 
 def _is_repeated(field: Any) -> bool:
@@ -275,11 +275,17 @@ class AvroCodec:
         """The fields with aliases."""
         pairs: list[tuple[str, str]] = []
 
-        def look(part: Any) -> None:
-            for inner in part.values() if isinstance(part, dict) else part if isinstance(part, list) else []:
-                look(inner)
-            if isinstance(part, dict) and isinstance(fields := part.get("fields"), list):
-                pairs.extend((f["name"], alias) for f in fields for alias in f.get("aliases", []))
+        def look(schema: Any) -> None:  # only where a type may stand, as a default value can look like one
+            if isinstance(schema, list):
+                for branch in schema:
+                    look(branch)
+            elif isinstance(schema, dict):
+                for place in ("type", "items", "values"):
+                    look(schema.get(place))
+                if schema.get("type") in ("record", "error"):
+                    for field in schema["fields"]:
+                        pairs.extend((field["name"], alias) for alias in field.get("aliases", []))
+                        look(field["type"])
 
         look(json.loads(self._definition))
         return pairs
@@ -367,8 +373,8 @@ class AvroCodec:
             return [self._fit(branch["items"], item, keys) for item in value]
         if kind in ("bytes", "fixed") and isinstance(value, str):  # each character stands for a byte
             data = value.encode("latin-1")
-            masked = redact_json(data, keys)
-            if masked is None or masked == data:
+            masked = redact_bytes(data, keys)
+            if masked == data:
                 return value
             return self._blank(branch) if kind == "fixed" else masked.decode("latin-1")
         return value

@@ -325,8 +325,9 @@ def run() -> None:
     """The program. After a second Ctrl+C it does not wait for deliveries under way, as Python would."""
     code = main()
     if code == 130:
-        with suppress(BrokenPipeError):
-            sys.stdout.flush()
+        for stream in (sys.stdout, sys.stderr):
+            with suppress(AttributeError, OSError, ValueError):  # closed, or never open
+                stream.flush()
         os._exit(
             code
         )  # one Ctrl+C has already waited for the answers to what was sent, a second one must not

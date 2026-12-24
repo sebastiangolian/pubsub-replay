@@ -430,6 +430,8 @@ MASKED = '{"email":"***REDACTED***"}'
         ('{"email": "SECRET", "cut o', "***REDACTED***"),
         ('he said "email": SECRET', "***REDACTED***"),
         ("the email is a secret", "the email is a secret"),
+        (r'INFO {"e\u006dail": "SECRET"}', "***REDACTED***"),
+        (r'x "{\"email\"\n:\"SECRET\"}"', "***REDACTED***"),
         ('{"n": 1.10}\n[2]', '{"n": 1.10}\n[2]'),
         ('{"n": 1, "cut o', '{"n": 1, "cut o'),
     ],

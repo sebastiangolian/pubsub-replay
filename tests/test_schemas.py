@@ -716,3 +716,33 @@ def test_an_avro_schema_that_refers_to_itself_is_kept_as_base64():
 
     assert result == event
     assert "is kept as base64: the payload has no JSON form" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "text", ['INFO {"email": "SECRET"}', '{"email": "SECRET"', '\x00{"email": "SECRET"}\x01']
+)
+def test_bytes_that_are_not_quite_json_are_masked_as_a_whole(text):
+    proto = Schema("p", "protobuf", 'syntax = "proto3"; message M { bytes raw = 1; int32 n = 2; }')
+    avro = Schema("a", "avro", json.dumps(record(raw="bytes", n="int")))
+
+    assert redacted_json({"raw": in_base64(text), "n": 1}, {"email"}, proto) == {
+        "raw": in_base64(REDACTED),
+        "n": 1,
+    }
+    assert redacted_json({"raw": text, "n": 1}, {"email"}, avro) == {"raw": "", "n": 1}
+
+
+def test_a_default_that_looks_like_a_record_is_no_schema():
+    inner = {
+        "type": "record",
+        "name": "C",
+        "fields": [{"name": "fields", "type": {"type": "array", "items": "string"}}],
+    }
+    definition = record(email="string", c=inner)
+    definition["fields"][1]["default"] = {"fields": ["id"]}
+    schema = Schema("s", "avro", json.dumps(definition))
+
+    assert redacted_json({"email": "SECRET", "c": {"fields": ["q"]}}, {"email"}, schema) == {
+        "email": REDACTED,
+        "c": {"fields": ["q"]},
+    }
