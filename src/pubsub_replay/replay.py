@@ -1,17 +1,60 @@
-"""Turning a recording into a sequence of deliveries: selection, duplicates, shuffling and pacing."""
+"""Turning a recording into a sequence of deliveries: duplicates, shuffling, pacing, retries."""
 
 from __future__ import annotations
 
+import heapq
 import random
 import time
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from typing import Protocol
 
 from .recording import Event
 
 
+@dataclass(frozen=True)
+class Answer:
+    """What the consumer did with one delivery."""
+
+    acked: bool
+    text: str
+
+
+@dataclass(frozen=True)
+class Delivery:
+    """One attempt to deliver the message at ``index`` in the plan."""
+
+    index: int
+    event: Event
+    attempt: int
+    answer: Answer
+    seconds: float
+    retry_in: float | None = None  # None: acked, or out of attempts
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """The retry policy and dead letter limit of a subscription; the defaults deliver only once."""
+
+    attempts: int = 1
+    min_backoff: float = 1.0
+    max_backoff: float = 60.0
+
+    def __post_init__(self):
+        if self.attempts < 1:
+            raise ValueError("attempts must be at least 1")
+        if self.max_backoff < self.min_backoff:
+            raise ValueError("the maximum backoff is shorter than the minimum")
+
+    def backoff(self, attempt: int) -> float:
+        """How long to wait after failed attempt number ``attempt``: doubles up to the maximum."""
+        return min(self.max_backoff, self.min_backoff * 2 ** min(attempt - 1, 60))
+
+
 class Sender(Protocol):
-    def send(self, event: Event) -> str: ...
+    def send(self, event: Event, attempt: int) -> Answer: ...
 
 
 def build_plan(
@@ -26,15 +69,75 @@ def build_plan(
     return plan
 
 
-def run_plan(
+def deliver(
     plan: list[Event],
     sender: Sender,
     *,
+    retry: RetryPolicy | None = None,
+    concurrency: int = 1,
     delay: float = 0.0,
-    report: Callable[[int, Event, str], None] = lambda i, event, result: None,
-    sleep: Callable[[float], None] = time.sleep,
-) -> None:
+    report: Callable[[Delivery], None] = lambda delivery: None,
+) -> list[Delivery]:
+    """Deliver ``plan`` the way a push subscription does and return the last delivery of each message.
+
+    Up to ``concurrency`` deliveries are in flight at once, started in the order of the plan. A message that
+    is not acked is delivered again after a backoff, while others go on. Messages with the same ordering key
+    are delivered one at a time, so a failing one holds back those behind it until it is acked or given up.
+    """
+    if concurrency < 1:
+        raise ValueError("concurrency must be at least 1")
+    retry = retry or RetryPolicy()
+    # A lane is a run of messages that must wait for each other; only its first message can be delivered.
+    lanes: dict[object, deque[int]] = {}
     for i, event in enumerate(plan):
-        if i and delay:
-            sleep(delay)
-        report(i, event, sender.send(event))
+        lanes.setdefault(event.ordering_key or i, deque()).append(i)
+    attempts = [0] * len(plan)
+    last: list[Delivery | None] = [None] * len(plan)
+    ready = [lane[0] for lane in lanes.values()]  # heap of message indexes
+    heapq.heapify(ready)
+    waiting: list[tuple[float, int]] = []  # heap of (time of the next attempt, message index)
+    running: dict[Future, int] = {}
+    next_start = 0.0
+
+    def attempt(i: int) -> tuple[Answer, float]:
+        started = time.monotonic()
+        return sender.send(plan[i], attempts[i]), time.monotonic() - started
+
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        while ready or waiting or running:
+            now = time.monotonic()
+            while waiting and waiting[0][0] <= now:
+                heapq.heappush(ready, heapq.heappop(waiting)[1])
+            while ready and len(running) < concurrency and next_start <= now:
+                i = heapq.heappop(ready)
+                attempts[i] += 1
+                running[pool.submit(attempt, i)] = i
+                next_start = now + delay
+            pause = _time_until(
+                [waiting[0][0]] if waiting else [],
+                [next_start] if ready and len(running) < concurrency else [],
+            )
+            if not running:
+                time.sleep(pause or 0.0)
+                continue
+            for future in wait(running, timeout=pause, return_when=FIRST_COMPLETED).done:
+                i = running.pop(future)
+                answer, seconds = future.result()
+                again = not answer.acked and attempts[i] < retry.attempts
+                retry_in = retry.backoff(attempts[i]) if again else None
+                delivery = last[i] = Delivery(i, plan[i], attempts[i], answer, seconds, retry_in)
+                if retry_in is not None:
+                    heapq.heappush(waiting, (time.monotonic() + retry_in, i))
+                else:
+                    lane = lanes[plan[i].ordering_key or i]
+                    lane.popleft()
+                    if lane:
+                        heapq.heappush(ready, lane[0])
+                report(delivery)
+    return [delivery for delivery in last if delivery is not None]
+
+
+def _time_until(*moments: list[float]) -> float | None:
+    """Seconds until the earliest of ``moments``, or None when there is none to wait for."""
+    times = [moment for group in moments for moment in group]
+    return max(0.0, min(times) - time.monotonic()) if times else None
