@@ -82,9 +82,14 @@ class ProtobufCodec:
             raise ValueError(f"the data does not fit the schema: {e}") from None
 
     def redact(self, data: bytes, keys: set[str]) -> bytes:
+        from google.protobuf.message import EncodeError
+
         message = self._parse(data)
         self._redact(message, keys)
-        return message.SerializeToString(deterministic=True)
+        try:
+            return message.SerializeToString(deterministic=True)
+        except EncodeError as e:  # a field that proto2 requires
+            raise ValueError(f"the schema needs a redacted field: {e}") from None
 
     def survives(self, data: bytes) -> bool:
         # Fields the schema does not know are kept by the parser but not by JSON.
@@ -157,12 +162,11 @@ class AvroCodec:
     def decode(self, data: bytes) -> Any:
         text = io.StringIO()
         self._fastavro.json_writer(text, self._schema, [self._read(data)])
-        return json.loads(text.getvalue())
+        return json.loads(text.getvalue(), parse_constant=str)  # NaN is not JSON, "NaN" is
 
     def encode(self, value: Any) -> bytes:
         try:
-            [native] = self._fastavro.json_reader(io.StringIO(json.dumps(value)), self._schema)
-            return self._write(native)
+            return self._write(self._from_json(self._schema, value))
         except Exception as e:  # fastavro lets all kinds of errors through for data of the wrong shape
             raise ValueError(f"the data does not fit the schema: {type(e).__name__}: {e}") from None
 
@@ -170,12 +174,45 @@ class AvroCodec:
         return self._write(self._redact(self._schema, self._read(data), keys))
 
     def survives(self, data: bytes) -> bool:
-        return self._read(self.encode(self.decode(data))) == self._read(data)
+        # The bytes have to match, because values alone do not tell which type of a union they are.
+        return self.encode(self.decode(data)) == data
+
+    def _from_json(self, schema: Any, value: Any) -> Any:
+        """Read Avro's JSON encoding. fastavro can do it too, but forgets which record of a union it was."""
+        if isinstance(schema, list):
+            if value is None:
+                return None
+            if not isinstance(value, dict) or len(value) != 1:
+                raise ValueError(f'a union needs a type and a value, like {{"string": "a"}}, got {value!r}')
+            [(name, inner)] = value.items()
+            for branch in self._branches(schema):
+                kind = _kind(branch)
+                if name == (branch["name"] if kind in ("record", "enum", "fixed") else kind):
+                    native = self._from_json(branch, inner)
+                    # (name, value) tells fastavro which type to write; for others it goes by the value.
+                    return (name, native) if kind == "record" or isinstance(branch, str) else native
+            raise ValueError(f"{name!r} is not a type of this union")
+        [branch] = self._branches(schema)
+        kind = _kind(branch)
+        if kind == "record":
+            fields = {field["name"]: field["type"] for field in branch["fields"]}
+            if unknown := sorted(set(value) - set(fields)):
+                raise ValueError(f"unknown field(s) {', '.join(unknown)}")
+            return {name: self._from_json(fields[name], item) for name, item in value.items()}
+        if kind == "array":
+            return [self._from_json(branch["items"], item) for item in value]
+        if kind == "map":
+            return {key: self._from_json(branch["values"], item) for key, item in value.items()}
+        if kind in ("bytes", "fixed"):
+            return value.encode("latin-1")
+        return float(value) if value in ("NaN", "Infinity", "-Infinity") and kind != "string" else value
 
     def _read(self, data: bytes) -> Any:
         stream = io.BytesIO(data)
         try:
-            value = self._fastavro.schemaless_reader(stream, self._schema, None)
+            value = self._fastavro.schemaless_reader(
+                stream, self._schema, None, return_record_name=True, return_record_name_override=True
+            )
         except Exception as e:
             raise ValueError(f"the payload does not fit the schema: {type(e).__name__}: {e}") from None
         if stream.read(1):
@@ -196,18 +233,27 @@ class AvroCodec:
         return [schema]
 
     def _redact(self, schema: Any, value: Any, keys: set[str]) -> Any:
+        if isinstance(value, tuple):  # one record of several in a union, with its name
+            name, record = value
+            [branch] = [b for b in self._branches(schema) if isinstance(b, dict) and b.get("name") == name]
+            return name, self._redact(branch, record, keys)
         for branch in self._branches(schema):
-            kind = branch["type"] if isinstance(branch, dict) else branch
-            if kind == "record" and isinstance(value, dict):
-                for field in branch["fields"]:
-                    if field["name"] in keys and field["name"] in value:
-                        value[field["name"]] = self._blank(field["type"])
-                    elif field["name"] in value:
-                        value[field["name"]] = self._redact(field["type"], value[field["name"]], keys)
-            elif kind == "array" and isinstance(value, list):
-                value = [self._redact(branch["items"], item, keys) for item in value]
-            elif kind == "map" and isinstance(value, dict):
-                value = {
+            kind = _kind(branch)
+            if (
+                kind == "record"
+                and isinstance(value, dict)
+                and {f["name"] for f in branch["fields"]} == set(value)
+            ):
+                return {
+                    field["name"]: self._blank(field["type"])
+                    if field["name"] in keys
+                    else self._redact(field["type"], value[field["name"]], keys)
+                    for field in branch["fields"]
+                }
+            if kind == "array" and isinstance(value, list):
+                return [self._redact(branch["items"], item, keys) for item in value]
+            if kind == "map" and isinstance(value, dict):
+                return {
                     k: self._blank(branch["values"]) if k in keys else self._redact(branch["values"], v, keys)
                     for k, v in value.items()
                 }
@@ -216,19 +262,26 @@ class AvroCodec:
     def _blank(self, schema: Any) -> Any:
         """A value that fits ``schema`` and tells nothing: the marker for a string, else null, 0, []..."""
         branches = self._branches(schema)
-        kinds = [branch["type"] if isinstance(branch, dict) else branch for branch in branches]
+        kinds = [_kind(branch) for branch in branches]
         if "string" in kinds:
-            return REDACTED
+            branch = branches[kinds.index("string")]
+            is_uuid = isinstance(branch, dict) and branch.get("logicalType") == "uuid"
+            return "00000000-0000-0000-0000-000000000000" if is_uuid else REDACTED
         if "null" in kinds:
             return None
         branch, kind = branches[0], kinds[0]
         if kind == "record":
-            return {field["name"]: self._blank(field["type"]) for field in branch["fields"]}
+            record = {field["name"]: self._blank(field["type"]) for field in branch["fields"]}
+            return (branch["name"], record) if kinds.count("record") > 1 else record
         if kind == "enum":
             return branch["symbols"][0]
         if kind == "fixed":
             return bytes(branch["size"])
         return {"boolean": False, "bytes": b"", "array": [], "map": {}}.get(kind, 0)
+
+
+def _kind(schema: Any) -> str:
+    return schema["type"] if isinstance(schema, dict) else schema
 
 
 CODECS: dict[str, Callable[[str], Codec]] = {"protobuf": ProtobufCodec, "avro": AvroCodec}

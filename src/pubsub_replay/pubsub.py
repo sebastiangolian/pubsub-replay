@@ -356,7 +356,7 @@ def with_schemas(
         schema = schemas[name]
         try:
             if schema and not schema.codec.survives(event.data):
-                raise ValueError("it has fields that the schema does not know")
+                raise ValueError("it would not come back the same from JSON")
         except ValueError as e:
             warn(f"message {event.message_id} is kept as base64: {e}")
             schema = None

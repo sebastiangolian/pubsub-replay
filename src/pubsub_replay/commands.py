@@ -20,7 +20,6 @@ from .api import prepare
 from .push import PushSender
 from .recording import (
     Event,
-    can_redact,
     check_output,
     event_payload,
     preview,
@@ -105,17 +104,13 @@ def _use_region(args: argparse.Namespace, topic: str | None) -> None:
 
 
 def _redacted(events: Iterable[Event], keys: set[str]) -> Iterator[Event]:
-    unread = 0
+    unread: list[Event] = []
     try:
         for event in events:
-            unread += bool(keys) and not can_redact(event)
-            yield redact_event(event, keys)
+            yield redact_event(event, keys, unread.append)
     finally:
         if unread:
-            print(
-                f"warning: {unread} message(s) have a payload that --redact cannot read; it was not masked",
-                file=sys.stderr,
-            )
+            _warn(f"{len(unread)} message(s) have a payload that --redact cannot read; it was not masked")
 
 
 def _prepared(args: argparse.Namespace, events: Iterable[Event]) -> Iterator[Event]:

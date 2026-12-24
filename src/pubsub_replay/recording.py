@@ -255,42 +255,75 @@ def _naming_the_line(path: Path, line_no: int) -> Iterator[None]:
         raise ValueError(f"{path}:{line_no}: {e}") from e
 
 
-def redact(value: Any, keys: set[str]) -> Any:
-    """Replace the values of the given keys anywhere in a JSON-like structure."""
-    if isinstance(value, dict):
-        return {k: REDACTED if k in keys else redact(v, keys) for k, v in value.items()}
-    if isinstance(value, list):
-        return [redact(v, keys) for v in value]
-    return value
+def redact_event(event: Event, keys: set[str], unread: Callable[[Event], None] = lambda event: None) -> Event:
+    """Mask ``keys`` in the attributes and in the payload, if it is JSON or has a schema.
 
-
-def redact_event(event: Event, keys: set[str]) -> Event:
-    """Redact ``keys`` in the attributes and, for JSON payloads and those with a schema, in the payload."""
+    ``unread`` is told about an event whose payload is neither and so was not looked into. A payload with a
+    schema that has no masked form is replaced as a whole.
+    """
     if not keys:
         return event
-    attributes = {k: REDACTED if k in keys else v for k, v in event.attributes.items()}
+    event = replace(event, attributes={k: REDACTED if k in keys else v for k, v in event.attributes.items()})
     if event.schema:
-        return replace(event, data=event.schema.codec.redact(event.data, keys), attributes=attributes)
-    value = _redactable(event)
-    # A payload without the keys keeps its exact bytes.
-    if value is not None and (redacted := redact(value, keys)) != value:
-        data = json.dumps(redacted, separators=(",", ":")).encode("utf-8")
-    else:
-        data = event.data
-    return replace(event, data=data, attributes=attributes)
+        try:
+            data = event.schema.codec.redact(event.data, keys)
+            if event.schema.codec.survives(data):
+                return replace(event, data=data)
+        except Exception:  # whatever went wrong, the payload must not get out as it is
+            pass
+        return replace(event, data=REDACTED.encode(), schema=None)
+    redacted = _redact_json(event.data, keys)
+    if redacted is None:
+        if event.data:
+            unread(event)
+        return event
+    return replace(event, data=redacted)
 
 
-def _redactable(event: Event) -> dict | list | None:
+class _Literal(str):
+    """A number exactly as it was written."""
+
+
+class _Members(list):
+    """The ``(key, value)`` pairs of a JSON object, repeated keys included."""
+
+
+def _redact_json(data: bytes, keys: set[str]) -> bytes | None:
+    """Mask ``keys`` anywhere in a JSON object or array and keep everything else as it is written.
+
+    Returns None if ``data`` is not one.
+    """
+
+    found = False
+
+    def mask(value: Any) -> Any:
+        nonlocal found
+        if isinstance(value, _Members):
+            found = found or any(k in keys for k, _ in value)
+            return _Members((k, REDACTED if k in keys else mask(v)) for k, v in value)
+        return [mask(item) for item in value] if isinstance(value, list) else value
+
+    def dump(value: Any) -> str:
+        if isinstance(value, _Members):
+            return "{" + ",".join(f"{json.dumps(k)}:{dump(v)}" for k, v in value) + "}"
+        if isinstance(value, list):
+            return "[" + ",".join(dump(item) for item in value) + "]"
+        return value if isinstance(value, _Literal) else json.dumps(value)
+
     try:
-        value = json.loads(event.data)
+        value = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_Members,
+            parse_float=_Literal,
+            parse_int=_Literal,
+            parse_constant=_Literal,
+        )
+        if not isinstance(value, list):  # objects are lists of members here
+            return None
+        masked = dump(mask(value))
     except (ValueError, RecursionError):
         return None
-    return value if isinstance(value, dict | list) else None
-
-
-def can_redact(event: Event) -> bool:
-    """Whether redaction can look inside the payload; otherwise only the attributes are redacted."""
-    return not event.data or event.schema is not None or _redactable(event) is not None
+    return masked.encode("utf-8") if found else data
 
 
 def printable(text: str) -> str:

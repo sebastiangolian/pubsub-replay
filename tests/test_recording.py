@@ -5,7 +5,6 @@ import pytest
 from pubsub_replay.recording import (
     REDACTED,
     Event,
-    can_redact,
     check_output,
     encode_payload,
     iter_selected,
@@ -257,10 +256,37 @@ def test_redact_reaches_into_json_that_is_stored_as_text():
 
 
 @pytest.mark.parametrize(
-    ("data", "expected"), [(b'{"a": 1}', True), (b"", True), (b"email=a@b.pl", False), (b"\x0a\xff", False)]
+    ("data", "is_read"),
+    [
+        (b'{"a": 1}', True),
+        (b"", True),
+        (b"email=a@b.pl", False),
+        (b"\x0a\xff", False),
+        (b"[" * 5000 + b"]" * 5000, False),
+    ],
 )
-def test_can_redact_tells_which_payloads_redaction_understands(data, expected):
-    assert can_redact(Event(data)) is expected
+def test_redact_tells_which_payloads_it_did_not_read(data, is_read):
+    unread = []
+
+    assert redact_event(Event(data), {"email"}, unread.append) == Event(data)
+    assert unread == ([] if is_read else [Event(data)])
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        # a repeated key: the first one is as readable in the file as the last
+        (b'{"u":{"email":"s@x.pl"},"u":{"id":1}}', b'{"u":{"email":"***REDACTED***"},"u":{"id":1}}'),
+        (b'{"email":"s@x.pl","email":"t@x.pl"}', b'{"email":"***REDACTED***","email":"***REDACTED***"}'),
+        # everything else stays as written
+        (
+            b'{"n":12345678901234567.89,"big":1e400,"x":NaN,"i":1E2,"s":"\\ud800","email":1}',
+            b'{"n":12345678901234567.89,"big":1e400,"x":NaN,"i":1E2,"s":"\\ud800","email":"***REDACTED***"}',
+        ),
+    ],
+)
+def test_redact_misses_nothing_and_changes_nothing_else(data, expected):
+    assert redact_event(Event(data), {"email"}).data == expected
 
 
 def test_selection_can_run_to_the_end():

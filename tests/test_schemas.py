@@ -7,7 +7,7 @@ from google.api_core.exceptions import PermissionDenied
 
 from pubsub_replay import schemas
 from pubsub_replay.pubsub import with_schemas
-from pubsub_replay.recording import Event, read_recording, write_recording
+from pubsub_replay.recording import Event, read_recording, redact_event, write_recording
 from pubsub_replay.schemas import REDACTED, Schema
 
 PROTO = Schema(
@@ -249,7 +249,7 @@ def test_with_schemas_keeps_a_message_the_schema_does_not_fully_describe():
     )
 
     assert [(event.data, event.schema) for event in result] == [(unknown_field, None), (b"\xff", None)]
-    assert "message 1 is kept as base64: it has fields that the schema does not know" in warnings[0]
+    assert "message 1 is kept as base64: it would not come back the same from JSON" in warnings[0]
     assert "message 2 is kept as base64: the payload does not fit the schema" in warnings[1]
 
 
@@ -264,3 +264,92 @@ def test_with_schemas_goes_on_without_access_to_the_schema():
     assert [event.schema for event in result] == [None, None]
     [warning] = warnings
     assert "login@1 are kept as base64: 403 pubsub.schemas.get" in warning
+
+
+UNION = Schema(
+    "events",
+    "avro",
+    json.dumps(
+        {
+            "type": "record",
+            "name": "Envelope",
+            "namespace": "a.b",
+            "fields": [
+                {
+                    "name": "event",
+                    "type": [
+                        {"type": "record", "name": "Created", "fields": [{"name": "id", "type": "string"}]},
+                        {"type": "record", "name": "Deleted", "fields": [{"name": "id", "type": "string"}]},
+                        {
+                            "type": "record",
+                            "name": "Merged",
+                            "fields": [{"name": "id", "type": "long"}, {"name": "n", "type": "int"}],
+                        },
+                        {"type": "map", "values": "string"},
+                    ],
+                },
+                {"name": "size", "type": ["null", "int", "long"]},
+            ],
+        }
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("data", "value"),
+    [
+        (b"\x00\x027\x00", {"event": {"a.b.Created": {"id": "7"}}, "size": None}),
+        (b"\x02\x027\x02\x0a", {"event": {"a.b.Deleted": {"id": "7"}}, "size": {"int": 5}}),
+        (b"\x04\x0e\x02\x00", {"event": {"a.b.Merged": {"id": 7, "n": 1}}, "size": None}),
+        (b"\x06\x02\x04id\x027\x00\x00", {"event": {"map": {"id": "7"}}, "size": None}),
+    ],
+)
+def test_avro_keeps_the_type_chosen_in_a_union(data, value):
+    assert UNION.codec.decode(data) == value
+    assert UNION.codec.encode(value) == data
+    assert UNION.codec.survives(data)
+
+
+def test_avro_that_json_cannot_tell_apart_does_not_survive():
+    small_number_as_long = b"\x00\x027\x04\x0a"
+
+    assert not UNION.codec.survives(small_number_as_long)
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"\x02\x027\x00", {"a.b.Deleted": {"id": REDACTED}}),
+        (b"\x04\x0e\x02\x00", {"a.b.Merged": {"id": 0, "n": 1}}),
+        (b"\x06\x02\x04id\x027\x00\x00", {"map": {"id": REDACTED}}),
+    ],
+)
+def test_redact_in_a_union_of_records(data, expected):
+    assert UNION.codec.decode(UNION.codec.redact(data, {"id"}))["event"] == expected
+
+
+def test_redact_an_avro_uuid():
+    field = {"name": "id", "type": {"type": "string", "logicalType": "uuid"}}
+    schema = Schema("s", "avro", json.dumps({"type": "record", "name": "A", "fields": [field]}))
+    data = schema.codec.encode({"id": "12345678-1234-5678-1234-567812345678"})
+
+    redacted = redact_event(Event(data, schema=schema), {"id"})
+
+    assert redacted.schema == schema
+    assert schema.codec.decode(redacted.data) == {"id": "00000000-0000-0000-0000-000000000000"}
+
+
+def test_a_payload_that_cannot_be_masked_is_replaced_as_a_whole():
+    schema = Schema("s", "protobuf", 'syntax = "proto2"; message A { required int64 ssn = 1; }')
+    data = schema.codec.encode({"ssn": 123456789})
+
+    assert redact_event(Event(data, schema=schema), {"ssn"}) == Event(REDACTED.encode())
+
+
+def test_avro_nan_becomes_standard_json():
+    field = {"name": "x", "type": "double"}
+    schema = Schema("s", "avro", json.dumps({"type": "record", "name": "A", "fields": [field]}))
+    data = b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
+
+    assert schema.codec.decode(data) == {"x": "NaN"}
+    assert schema.codec.survives(data)

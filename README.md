@@ -167,8 +167,9 @@ Each line holds one message, see [examples/course-events.jsonl](examples/course-
 - `record` and `tap` do not touch a file that already holds messages unless you pass `--append` or `--overwrite`,
   and even then only once the first message arrives.
 - `--redact KEY` masks that key in attributes and anywhere in JSON payloads and those with a schema, before
-  anything is written to disk. A value in a schema that is not a string is left out or blanked instead. It cannot
-  look inside other payloads and warns when it meets one. In this repository, recordings are git-ignored
+  anything is written to disk. A value in a schema that is not a string is left out or blanked instead, and a payload
+  that has no valid masked form is replaced as a whole. It cannot look inside other payloads and warns when it meets
+  one. In this repository, recordings are git-ignored
   (`*.jsonl`) because they can contain real data; do the same in yours.
 
 ## Topics with a schema
