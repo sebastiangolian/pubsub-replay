@@ -97,8 +97,16 @@ def has_value(event: Event, path: str, value: Any) -> bool:
             value = load_exact(value)
         except (ValueError, RecursionError):
             return False
-    # To Python, 1 is the same as true.
-    return isinstance(actual, bool) == isinstance(value, bool) and actual == value
+    return _equal(actual, value)
+
+
+def _equal(a: Any, b: Any) -> bool:
+    """Like ``==``, for which 1 is the same as true."""
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(_equal, a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_equal(a[key], b[key]) for key in a)
+    return isinstance(a, bool) == isinstance(b, bool) and a == b
 
 
 def _check_path(path: str) -> None:

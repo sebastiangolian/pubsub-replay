@@ -352,12 +352,29 @@ def test_a_required_protobuf_field_is_set_to_its_default():
     assert schema.codec.decode(redacted.data) == {"ssn": "0"}
 
 
-def test_a_payload_that_cannot_be_masked_is_replaced_as_a_whole():
-    definition = 'syntax = "proto2"; message A { required B b = 1; message B { required int64 ssn = 1; } }'
+def test_a_required_protobuf_message_is_set_to_the_least_it_takes():
+    definition = """
+    syntax = "proto2";
+    message A {
+      required B b = 1;
+      message B { required int64 ssn = 1; required string s = 2; optional int32 n = 3; }
+    }
+    """
     schema = Schema("s", "protobuf", definition)
-    data = schema.codec.encode({"b": {"ssn": 123456789}})
+    data = schema.codec.encode({"b": {"ssn": 123456789, "s": "x", "n": 1}})
 
-    assert redact_event(Event(data, schema=schema), {"b"}) == Event(REDACTED.encode())
+    redacted = redact_event(Event(data, schema=schema), {"b"})
+
+    assert schema.codec.decode(redacted.data) == {"b": {"ssn": "0", "s": REDACTED}}
+
+
+def test_a_payload_that_cannot_be_masked_is_replaced_as_a_whole(monkeypatch):
+    def fail(self, value, keys):
+        raise ValueError("no way")
+
+    monkeypatch.setattr(schemas.ProtobufCodec, "fit", fail)
+
+    assert redact_event(Event(PROTO.codec.encode(LOGIN), schema=PROTO), {"email"}) == Event(REDACTED.encode())
 
 
 def test_avro_nan_becomes_standard_json():
@@ -495,9 +512,11 @@ def in_base64(text):
     return base64.b64encode(text.encode()).decode()
 
 
+PACKED = in_base64(HIDDEN)
 MASKED = in_base64(f'{{"email":"{REDACTED}"}}')
 ANY = """import "google/protobuf/any.proto";
     message M { message I { string note = 1; } google.protobuf.Any p = 1; }"""
+ANY_TYPE = "type.googleapis.com/google.protobuf.Any"
 USER = {"type": "record", "name": "V", "fields": [{"name": "email", "type": "string"}]}
 
 
@@ -577,6 +596,44 @@ USER = {"type": "record", "name": "V", "fields": [{"name": "email", "type": "str
             {"p": {}, "mail": "SECRET"},
             {"p": {}, "mail": REDACTED},
         ),
+        (
+            "protobuf",
+            'import "google/protobuf/any.proto"; import "google/protobuf/wrappers.proto";'
+            " message M { google.protobuf.Any p = 1; google.protobuf.BytesValue unused = 2; }",
+            {"p": {"@type": "type.googleapis.com/google.protobuf.BytesValue", "value": PACKED}},
+            {"p": {"@type": "type.googleapis.com/google.protobuf.BytesValue", "value": MASKED}},
+        ),
+        (
+            "protobuf",
+            'import "google/protobuf/any.proto";'
+            " message M { google.protobuf.Any p = 1; message I { int32 email = 1; int32 n = 2; } }",
+            {"p": {"@type": ANY_TYPE, "value": {"@type": "type.googleapis.com/M.I", "email": 7, "n": 1}}},
+            {"p": {"@type": ANY_TYPE, "value": {"@type": "type.googleapis.com/M.I", "n": 1}}},
+        ),
+        (  # extensions
+            "proto2",
+            "package p; message M { optional int32 n = 1; extensions 100 to 200; extend M {"
+            " optional string email = 100; optional bytes raw = 101; optional X x = 102; }"
+            " message X { optional int32 email = 1; optional int32 n = 2; } }",
+            {"n": 1, "[p.M.email]": "SECRET", "[p.M.raw]": PACKED, "[p.M.x]": {"email": 7, "n": 2}},
+            {"n": 1, "[p.M.email]": REDACTED, "[p.M.raw]": MASKED, "[p.M.x]": {"n": 2}},
+        ),
+        (  # another name for older readers
+            "avro",
+            {
+                "type": "record",
+                "name": "R",
+                "fields": [{"name": "m", "aliases": ["email"], "type": "string"}],
+            },
+            {"m": "SECRET"},
+            {"m": REDACTED},
+        ),
+        (  # a blank record would hold a blank record and so on
+            "avro",
+            record(email=["R", "int"]),
+            {"email": {"int": 777}},
+            {"email": {"int": 0}},
+        ),
         (  # a message that looks like a list, as it has something called add
             "protobuf",
             "message M { message O { int32 add = 1; } O op = 1; int32 email = 2; }",
@@ -586,9 +643,11 @@ USER = {"type": "record", "name": "V", "fields": [{"name": "email", "type": "str
     ],
 )
 def test_nothing_to_mask_gets_past_a_schema(type, definition, message, expected):
-    if type == "protobuf":
-        definition = 'syntax = "proto3"; ' + definition
-    schema = Schema("s", type, definition if type == "protobuf" else json.dumps(definition))
+    if type == "avro":
+        schema = Schema("s", type, json.dumps(definition))
+    else:
+        syntax = "proto3" if type == "protobuf" else type
+        schema = Schema("s", "protobuf", f'syntax = "{syntax}"; {definition}')
     packed = schema.codec.encode(message)
 
     assert redacted_json(message, {"email", "é-mail"}, schema) == expected
@@ -625,21 +684,14 @@ def test_a_schema_may_come_after_its_messages(tmp_path):
 
 
 def test_json_that_does_not_fit_is_reported_and_masked_by_both_names_of_a_field():
-    definition = """
-    syntax = "proto2";
-    message A {
-      required B b = 1;
-      optional string user_email = 2 [json_name = "mail"];
-      message B { required int64 n = 1; }
-    }
-    """
+    definition = 'syntax = "proto3"; message A { string user_email = 1 [json_name = "mail"]; }'
     schema = Schema("s", "protobuf", definition)
     unread = []
-    event = json_encoded({"b": {"n": 1}, "mail": "SECRET"}, schema)
+    event = json_encoded({"unknown": 1, "mail": "SECRET"}, schema)
 
-    redacted = redact_event(event, {"b", "user_email"}, unread.append, lambda event: schema)
+    redacted = redact_event(event, {"user_email"}, unread.append, lambda event: schema)
 
-    assert json.loads(redacted.data) == {"b": REDACTED, "mail": REDACTED}
+    assert json.loads(redacted.data) == {"unknown": 1, "mail": REDACTED}
     assert unread == [event]
 
 
