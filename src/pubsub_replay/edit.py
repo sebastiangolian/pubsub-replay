@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 from dataclasses import replace
 from typing import Any
@@ -43,7 +42,7 @@ def set_value(event: Event, path: str, value: Any) -> Event:
         encoding, current = event_payload(event)
         if encoding in ("text", "base64"):
             raise ValueError(f"cannot set {path}: the payload is {encoding}, not JSON")
-        value = _set_inside(copy.deepcopy(current), rest.split("."), value, path)
+        value = _set_inside(current, rest.split("."), value, path)
     if event.schema:
         return replace(event, data=event.schema.codec.encode(value))
     return replace(event, data=decode_payload("text" if isinstance(value, str) else "json", value))

@@ -8,6 +8,7 @@ from pubsub_replay.recording import (
     check_output,
     encode_payload,
     iter_selected,
+    preview,
     read_recording,
     redact_event,
     write_recording,
@@ -379,3 +380,19 @@ def test_redact_reads_json_in_a_string_with_an_unpaired_surrogate():
     redacted = redact_event(event, {"email"})
 
     assert json.loads(json.loads(redacted.data)["note"]) == {"email": "***REDACTED***", "t": "\ud83d"}
+
+
+def test_a_schema_that_is_not_a_name_is_a_mistake_in_the_line(tmp_path):
+    path = tmp_path / "events.jsonl"
+    path.write_text('{"data": "x"}\n{"schema": ["s"], "encoding": "avro", "data": {}}\n')
+
+    with pytest.raises(ValueError, match=r'events\.jsonl:2: "schema" must name the avro schema'):
+        read_recording(path)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("a\nbcdef", "a\\nb…"), ("abc\n", "abc\\n"), ("abcde", "abcde"), ("abcdef", "abcd…")],
+)
+def test_preview_counts_the_escaped_characters(text, expected):
+    assert preview(Event(text.encode()), width=5) == expected

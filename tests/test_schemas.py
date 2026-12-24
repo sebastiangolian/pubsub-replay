@@ -571,3 +571,15 @@ def test_json_is_masked_with_a_warning_when_its_schema_cannot_be_read():
     assert [json.loads(event.data) for event in events] == [{"count": REDACTED}] * 2
     [warning] = warnings
     assert "the topic may not accept them back" in warning
+
+
+def test_a_schema_may_come_after_its_messages(tmp_path):
+    path = tmp_path / "events.jsonl"
+    schema = {"schema": "s", "type": PROTO.type, "definition": PROTO.definition}
+    first = {"message_id": "1", "encoding": "protobuf", "schema": "s", "data": {"user_id": "u1"}}
+    path.write_text("\n".join(json.dumps(line) for line in (first, {"message_id": "2", "data": "x"}, schema)))
+
+    events = read_recording(path)
+
+    assert [event.message_id for event in events] == ["1", "2"]
+    assert events[0].data == PROTO.codec.encode({"user_id": "u1"})

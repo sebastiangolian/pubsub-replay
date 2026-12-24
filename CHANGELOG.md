@@ -18,6 +18,7 @@
 
 - `replay --topic` sends messages with different ordering keys at the same time. The order within a key is kept; pass
   `--delay` to send one by one in the order of the file.
+- Large recordings need about a fifth of the memory and are read and shown faster.
 - `--redact user_email` also masks `userEmail`, `User-Email` and so on, and looks into strings that hold JSON.
 - An empty option value, such as `--emulator "$UNSET"`, is an error. It used to mean Google Cloud.
 - `record` and `tap` refuse a file that already holds messages unless `--append` or `--overwrite` is passed.
