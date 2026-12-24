@@ -88,8 +88,8 @@ def replay_events(
     """Deliver a recording to a push endpoint and return the last delivery of each message, in order.
 
     ``target`` is a URL or the test client of a FastAPI, Starlette or Flask app, and ``path`` that of the
-    endpoint; for a URL it may be a part of it. The other options are those of ``pubsub-replay replay``,
-    except that a retry does not wait unless ``min_backoff`` says so, and ``ack_deadline`` applies only to a URL.
+    endpoint; for a URL it may be a part of it. The other options are those of ``pubsub-replay replay``.
+    Unlike there, a retry does not wait unless ``min_backoff`` says so. ``ack_deadline`` is only for a URL.
 
         assert all(delivery.acked for delivery in replay_events("events.jsonl", client, "/push", duplicate=2))
     """
