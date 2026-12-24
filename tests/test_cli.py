@@ -5,6 +5,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -627,3 +628,32 @@ def test_show_and_replay_pick_messages_by_a_value(tmp_path, capsys):
 
     assert main(["replay", str(path), "--push", "http://x", "--dry-run", *where, "--set", "data.n=9"]) == 0
     assert capsys.readouterr().out == '[1/1] 3: would send {"n": 9}\n'
+
+
+def test_a_second_ctrl_c_does_not_wait_for_the_consumer(tmp_path):
+    file = write(tmp_path / "events.jsonl", {"data": "a"}, {"data": "b"})
+    dead = tmp_path / "dead.jsonl"
+    signal.signal(signal.SIGINT, signal.default_int_handler)  # see tap_process in test_emulator
+
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        url = f"http://127.0.0.1:{silent.getsockname()[1]}"
+        options = ["--concurrency", "2", "--ack-deadline", "30", "--dead-letter", str(dead)]
+        process = subprocess.Popen(
+            [sys.executable, "-m", "pubsub_replay", "replay", file, "--push", url, *options],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        # The check that something listens, and two deliveries, which stay open as long as they are held here.
+        connections = [silent.accept()[0] for _ in range(3)]
+        time.sleep(0.5)
+        process.send_signal(signal.SIGINT)
+        time.sleep(0.5)
+        assert process.poll() is None  # waits for the answers
+        process.send_signal(signal.SIGINT)
+        output, _ = process.communicate(timeout=10)
+        for opened in connections:
+            opened.close()
+
+    assert process.returncode == 130
+    assert "2 message(s): 0 acked, 0 not acked, 2 unfinished" in output
+    assert [e.data for e in read_recording(dead)] == [b"a", b"b"]

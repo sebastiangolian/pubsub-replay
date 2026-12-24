@@ -15,7 +15,7 @@ schemas = ["fastavro>=1.9", "grpcio-tools>=1.60"]
 dev = ["pubsub-replay[schemas]", "flask>=3", "httpx>=0.27", "mypy>=1.11", "pytest>=8", "ruff>=0.6", "starlette>=0.40"]
 
 [project.scripts]
-pubsub-replay = "pubsub_replay.cli:main"
+pubsub-replay = "pubsub_replay.cli:run"
 
 [project.entry-points.pytest11]
 pubsub_replay = "pubsub_replay.pytest_plugin"
