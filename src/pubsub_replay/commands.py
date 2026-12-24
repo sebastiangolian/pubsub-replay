@@ -30,6 +30,7 @@ from .recording import (
     write_recording,
 )
 from .replay import Delivery, RetryPolicy, deliver
+from .schemas import Schema
 
 
 def _project(args: argparse.Namespace) -> str:
@@ -103,11 +104,13 @@ def _use_region(args: argparse.Namespace, topic: str | None) -> None:
     connection.use_region(region)
 
 
-def _redacted(events: Iterable[Event], keys: set[str]) -> Iterator[Event]:
+def _redacted(
+    events: Iterable[Event], keys: set[str], json_schema: Callable[[Event], Schema | None]
+) -> Iterator[Event]:
     unread: list[Event] = []
     try:
         for event in events:
-            yield redact_event(event, keys, unread.append)
+            yield redact_event(event, keys, unread.append, json_schema)
     finally:
         if unread:
             _warn(f"{len(unread)} message(s) have a payload that --redact cannot read; it was not masked")
@@ -116,8 +119,11 @@ def _redacted(events: Iterable[Event], keys: set[str]) -> Iterator[Event]:
 def _prepared(args: argparse.Namespace, events: Iterable[Event]) -> Iterator[Event]:
     """What ``tap`` and ``record`` do to pulled events before writing them."""
     # Redaction needs the schema even with --raw, which only changes how the payload is written.
-    with_schema = pubsub.with_schemas(events, warn=_warn)
-    return _redacted(with_schema if args.redact or not args.raw else events, set(args.redact or []))
+    lookup = pubsub.SchemaLookup(warn=_warn)
+    with_schema = pubsub.with_schemas(events, lookup, warn=_warn)
+    return _redacted(
+        with_schema if args.redact or not args.raw else events, set(args.redact or []), lookup.for_json
+    )
 
 
 def topics(args: argparse.Namespace) -> int:

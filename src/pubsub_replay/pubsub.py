@@ -333,39 +333,56 @@ def fetch_schema(name: str) -> Schema:
     return Schema(name, "avro" if avro else "protobuf", schema.definition)
 
 
+class SchemaLookup:
+    """Finds the schema named in the attributes of a message and downloads each one only once."""
+
+    def __init__(
+        self,
+        fetch: Callable[[str], Schema] | None = None,
+        warn: Callable[[str], None] = lambda text: None,
+    ):
+        self._fetch = fetch or fetch_schema
+        self._warn = warn
+        self._schemas: dict[str, Schema | None] = {}
+
+    def for_binary(self, event: Event) -> Schema | None:
+        return self._find(event, "BINARY", "are kept as base64")
+
+    def for_json(self, event: Event) -> Schema | None:
+        return self._find(event, "JSON", "are redacted without it, so the topic may not accept them back")
+
+    def _find(self, event: Event, encoding: str, otherwise: str) -> Schema | None:
+        from google.api_core.exceptions import GoogleAPIError
+
+        if event.attributes.get("googclient_schemaencoding") != encoding:
+            return None
+        name = event.attributes.get("googclient_schemaname", "")
+        if revision := event.attributes.get("googclient_schemarevisionid"):
+            name += f"@{revision}"
+        if name not in self._schemas:
+            self._schemas[name] = None
+            try:
+                schema = self._fetch(name)
+                _ = schema.codec  # fails here, once, if the definition cannot be used
+                self._schemas[name] = schema
+            except (GoogleAPIError, ValueError) as e:
+                self._warn(f"payloads with the schema {name} {otherwise}: {e}")
+        return self._schemas[name]
+
+
 def with_schemas(
-    events: Iterable[Event],
-    *,
-    fetch: Callable[[str], Schema] | None = None,
-    warn: Callable[[str], None] = lambda text: None,
+    events: Iterable[Event], lookup: SchemaLookup, *, warn: Callable[[str], None] = lambda text: None
 ) -> Iterator[Event]:
     """Attach its schema to every binary message of a topic with one, so that it is recorded readable.
 
     A message whose schema cannot be fetched or does not describe all of it stays as it is, with a warning.
     """
-    from google.api_core.exceptions import GoogleAPIError
-
-    schemas: dict[str, Schema | None] = {}
     for event in events:
-        if event.attributes.get("googclient_schemaencoding") != "BINARY":
-            yield event
-            continue
-        name = event.attributes.get("googclient_schemaname", "")
-        if revision := event.attributes.get("googclient_schemarevisionid"):
-            name += f"@{revision}"
-        if name not in schemas:
-            try:
-                fetched = (fetch or fetch_schema)(name)
-                _ = fetched.codec  # fails here, once, if the definition cannot be used
-                schemas[name] = fetched
-            except (GoogleAPIError, ValueError) as e:
-                schemas[name] = None
-                warn(f"payloads with the schema {name} are kept as base64: {e}")
-        schema = schemas[name]
+        schema = lookup.for_binary(event)
         try:
             if schema and not schema.codec.survives(event.data):
                 raise ValueError("it would not come back the same from JSON")
         except ValueError as e:
             warn(f"message {event.message_id} is kept as base64: {e}")
             schema = None
-        yield replace(event, schema=schema)
+        yield replace(event, schema=schema) if schema else event

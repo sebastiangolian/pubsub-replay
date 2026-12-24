@@ -187,8 +187,8 @@ recording too, so replaying needs no access to it:
 {"message_id": "7", "attributes": {"event": "on-login"}, "encoding": "protobuf", "schema": "projects/my-proj/schemas/login@8b53e4a6", "data": {"user_id": "u1"}}
 ```
 
-If the topic uses the JSON encoding of its schema, payloads are recorded as plain JSON. Redacting them may then give a
-message that the topic does not accept back.
+If the topic uses the JSON encoding of its schema, payloads are recorded as plain JSON. `--redact` then reads the schema
+to mask values with ones that the topic accepts back: a number, for example, is left out or becomes 0.
 
 If a payload would lose something on the way to JSON and back, or the schema cannot be used, the message is stored
 as `base64` with a warning.

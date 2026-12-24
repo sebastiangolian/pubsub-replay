@@ -28,6 +28,10 @@
 
 ### Fixed
 
+- A payload with a `google.protobuf.Any` was not decoded, unless its type happened to be loaded already.
+- `--redact` on a topic with the JSON encoding of a schema gave messages that the topic did not accept back.
+- `--redact` missed JSON inside an Avro `bytes` field, some records in an Avro union, and JSON text with an unpaired
+  surrogate.
 - A script that waited for the first line of `tap` got it only with the first message.
 - `topics --match` also matched the project id.
 - `record` failed on a subscription whose topic was deleted.

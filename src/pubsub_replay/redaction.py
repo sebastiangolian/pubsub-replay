@@ -31,11 +31,8 @@ def redact_text(text: str, keys: Keys) -> str:
     """Mask ``keys`` in a string that is itself JSON, however many times encoded; return others as is."""
     if not text.lstrip().startswith(("{", "[", '"')):
         return text
-    try:
-        masked = redact_json(text.encode("utf-8"), keys)
-    except UnicodeEncodeError:  # an unpaired surrogate
-        return text
-    return text if masked is None else masked.decode("utf-8")
+    masked = _redact_json(text, keys)
+    return text if masked is None else masked
 
 
 class _Literal(str):
@@ -51,7 +48,18 @@ def redact_json(data: bytes, keys: Keys) -> bytes | None:
 
     Returns None if ``data`` is not one, nor a string that holds one with something to mask.
     """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    masked = _redact_json(text, keys)
+    if masked is None:
+        return None
+    return data if masked is text else masked.encode("utf-8")
 
+
+def _redact_json(text: str, keys: Keys) -> str | None:
+    """``redact_json`` for text. Returns ``text`` itself if there is nothing to mask."""
     found = False
 
     def mask(value: Any) -> Any:
@@ -76,7 +84,7 @@ def redact_json(data: bytes, keys: Keys) -> bytes | None:
 
     try:
         value = json.loads(
-            data.decode("utf-8"),
+            text,
             object_pairs_hook=_Members,
             parse_float=_Literal,
             parse_int=_Literal,
@@ -87,4 +95,4 @@ def redact_json(data: bytes, keys: Keys) -> bytes | None:
             return None
     except (ValueError, RecursionError):
         return None
-    return masked.encode("utf-8") if found else data
+    return masked if found else text
