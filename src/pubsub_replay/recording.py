@@ -17,7 +17,7 @@ from __future__ import annotations
 import base64
 import json
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -182,9 +182,16 @@ def check_output(path: Path, *, append: bool = False, overwrite: bool = False) -
         raise ValueError(f"{path} already exists: pass --append or --overwrite, or choose another file")
 
 
-def write_recording(path: Path, events: Iterable[Event], *, raw: bool = False, append: bool = False) -> int:
+def write_recording(
+    path: Path,
+    events: Iterable[Event],
+    *,
+    raw: bool = False,
+    append: bool = False,
+    written: Callable[[Event], None] = lambda event: None,
+) -> int:
     """Write ``events`` as they come. The file is opened with the first one, so a pull that fails or
-    finds nothing leaves an existing recording as it was."""
+    finds nothing leaves an existing recording as it was. ``written`` is told about each event in the file."""
     count = 0
     f = None
     schemas = set()
@@ -201,6 +208,7 @@ def write_recording(path: Path, events: Iterable[Event], *, raw: bool = False, a
             f.write(line)
             f.flush()  # a long tap can be stopped at any time; keep what is already recorded
             count += 1
+            written(event)
     finally:
         if f is not None:
             f.close()

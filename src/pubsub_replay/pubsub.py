@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 
 from .recording import Event
 from .schemas import Schema
@@ -187,8 +188,11 @@ def tap_subscription_name(topic: str) -> str:
 
 
 @contextmanager
-def temporary_subscription(topic: str) -> Iterator[str]:
+def temporary_subscription(topic: str, *, filter: str = "", since: datetime | None = None) -> Iterator[str]:
     """Create a pull subscription on ``topic`` that receives its own copy of every new message.
+
+    ``filter`` is a Pub/Sub filter on attributes. ``since`` also brings back older messages, which works only
+    for a topic that retains them.
 
     The subscription is deleted on exit, even after an error or Ctrl+C. If that fails (e.g. the network
     dropped), Pub/Sub removes it anyway after one day without activity.
@@ -196,6 +200,10 @@ def temporary_subscription(topic: str) -> Iterator[str]:
     from google.cloud import pubsub_v1
 
     subscriber = pubsub_v1.SubscriberClient(client_options=_client_options())
+    if since:
+        _check_retention(topic, since)
+    # Messages with an ordering key are then recorded in order. The emulator cannot seek such a subscription.
+    ordered = not (since and os.environ.get("PUBSUB_EMULATOR_HOST"))
     name = tap_subscription_name(topic)
     subscriber.create_subscription(
         request={
@@ -204,9 +212,15 @@ def temporary_subscription(topic: str) -> Iterator[str]:
             "ack_deadline_seconds": 60,
             "expiration_policy": {"ttl": {"seconds": 24 * 3600}},
             "labels": {"created-by": TAP_PREFIX},
-        }
+            "filter": filter,
+            "enable_message_ordering": ordered,
+        },
+        retry=None,  # a mistake in the filter is not going to go away
+        timeout=30,
     )
     try:
+        if since:
+            subscriber.seek(request={"subscription": name, "time": since}, timeout=30)
         yield name
     finally:
         try:
@@ -217,6 +231,20 @@ def temporary_subscription(topic: str) -> Iterator[str]:
                 " or remove it now with `pubsub-replay cleanup`"
             )
         subscriber.close()
+
+
+def _check_retention(topic: str, since: datetime) -> None:
+    from google.cloud import pubsub_v1
+
+    with pubsub_v1.PublisherClient(client_options=_client_options()) as publisher:
+        retention = publisher.get_topic(request={"topic": topic}, timeout=30).message_retention_duration
+    if not retention:
+        raise ValueError(
+            f"{short_name(topic)} does not retain messages, so --since has nothing to bring back"
+            " (see message retention in the topic's settings)"
+        )
+    if datetime.now(UTC) - since > retention:
+        raise ValueError(f"{short_name(topic)} retains messages only for {retention}; choose a later --since")
 
 
 def list_tap_subscriptions(project: str) -> list[str]:
