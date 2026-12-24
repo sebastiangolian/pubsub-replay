@@ -110,8 +110,8 @@ authentication (OIDC tokens) are not supported yet.
 ```bash
 make test             # unit tests
 make lint             # ruff
-make emulator         # Pub/Sub emulator in Docker on localhost:8085 (separate terminal)
-make test-emulator    # also runs the end-to-end record → replay test against it
+make test-emulator    # all tests, end-to-end ones included; starts the emulator in Docker if none is running
+make emulator-up      # keep an emulator running on localhost:8085; stop it with make emulator-down
 ```
 
 ## Ideas for later
