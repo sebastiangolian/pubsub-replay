@@ -199,6 +199,8 @@ messages, and they end up in the recording. It rejects attribute keys that start
 
 ## Projects, credentials and the emulator
 
+- `replay --topic` keeps the order of messages that share an ordering key and sends different keys at the same time.
+  With `--delay` it sends one message at a time, in the order of the file.
 - Topics and subscriptions can be given by name or as a full path (`projects/<project>/topics/<name>`). For a name,
   `--project` says where it is and defaults to `$GOOGLE_CLOUD_PROJECT`.
 - Google Cloud is reached with Application Default Credentials: `gcloud auth application-default login`.

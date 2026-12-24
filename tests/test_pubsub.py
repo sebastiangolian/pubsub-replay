@@ -1,4 +1,5 @@
 import socket
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -119,24 +120,64 @@ def test_topic_publisher_sends_publishable_attributes_through_the_chosen_endpoin
     assert reports == [(0, "published as id-0 (left out reserved attributes: googclient_schemaname)")]
 
 
-def test_topic_publisher_batches_without_reordering_or_mixing_keys(requests, monkeypatch):
+def test_topic_publisher_keeps_the_order_of_a_key_and_never_mixes_keys(requests, monkeypatch):
     monkeypatch.setattr(publish.TopicPublisher, "BATCH_MESSAGES", 2)
     monkeypatch.setattr(publish.TopicPublisher, "BATCH_BYTES", 5)
-    plan = [
-        Event(d, ordering_key=k) for d, k in [(b"1", "a"), (b"2", "a"), (b"3", "a"), (b"4", "b"), (b"5", "a")]
-    ]
-    plan += [Event(b"66666", ordering_key="a"), Event(b"7", ordering_key="a")]
+    keys = {"a": [b"1", b"2", b"3", b"66666", b"7"], "b": [b"4", b"5"]}
+    plan = [Event(d, ordering_key=k) for k, d in [("a", b"1"), ("b", b"4"), ("a", b"2"), ("a", b"3")]]
+    plan += [Event(d, ordering_key=k) for k, d in [("a", b"66666"), ("b", b"5"), ("a", b"7")]]
+    reports = []
 
-    publish.TopicPublisher(TOPIC).send_all(plan)
+    publish.TopicPublisher(TOPIC).send_all(plan, report=lambda i, event, result: reports.append((i, event)))
 
-    assert [[m.data for m in batch] for batch in requests] == [
-        [b"1", b"2"],
-        [b"3"],
-        [b"4"],
-        [b"5"],
-        [b"66666"],
-        [b"7"],
-    ]
+    batches = {key: [[m.data for m in b] for b in requests if b[0].ordering_key == key] for key in keys}
+    assert batches == {"a": [[b"1", b"2"], [b"3"], [b"66666"], [b"7"]], "b": [[b"4", b"5"]]}
+    assert all(len({m.ordering_key for m in batch}) == 1 for batch in requests)
+    assert reports == list(enumerate(plan))
+
+
+def test_topic_publisher_sends_different_keys_at_the_same_time(monkeypatch, fake_publisher):
+    both = threading.Barrier(2, timeout=5)  # breaks unless two requests are under way at once
+
+    def slow_publish(client, *, topic, messages, retry, timeout):
+        both.wait()
+        return SimpleNamespace(message_ids=[f"id-{m.data.decode()}" for m in messages])
+
+    monkeypatch.setattr("google.pubsub_v1.PublisherClient.publish", slow_publish)
+    results = []
+
+    publish.TopicPublisher(TOPIC).send_all(
+        [Event(b"1", ordering_key="a"), Event(b"2", ordering_key="b")],
+        report=lambda i, event, result: results.append(result),
+    )
+
+    assert results == ["published as id-1", "published as id-2"]
+
+
+def test_topic_publisher_reports_what_got_through_before_an_error(monkeypatch, fake_publisher):
+    monkeypatch.setattr(publish.TopicPublisher, "BATCH_MESSAGES", 1)
+    b_sent = threading.Event()
+    sent = []
+
+    def flaky_publish(client, *, topic, messages, retry, timeout):
+        [message] = messages
+        if message.data == b"a2":
+            assert b_sent.wait(5)
+            raise exceptions.PermissionDenied("no")
+        sent.append(message.data)
+        if message.data == b"b1":
+            b_sent.set()
+        return SimpleNamespace(message_ids=["id"])
+
+    monkeypatch.setattr("google.pubsub_v1.PublisherClient.publish", flaky_publish)
+    plan = [Event(d, ordering_key=k) for d, k in [(b"a1", "a"), (b"a2", "a"), (b"a3", "a"), (b"b1", "b")]]
+    reported = []
+
+    with pytest.raises(exceptions.PermissionDenied):
+        publish.TopicPublisher(TOPIC).send_all(plan, report=lambda i, event, result: reported.append(i))
+
+    assert reported == [0, 3]
+    assert sorted(sent) == [b"a1", b"b1"]  # a3 must not overtake a2
 
 
 def test_topic_publisher_with_a_delay_sends_one_by_one(requests):
